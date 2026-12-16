@@ -102,3 +102,45 @@ powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Uninstall
 
 `test.bat` 可用 `python.exe` 启动脚本并把控制台输出写入 `worker-console.log`。
 
+
+
+## 5. Linux / 树莓派认证 V3（web.wlan.bjtu）
+
+`autologin_pi.py` 是面向树莓派 / Debian 的 Linux 版脚本（V3），逻辑与 V2 一致，但去掉了所有 Windows 专用 API（`iphlpapi`、`IP_UNICAST_IF`、`netsh`、`CREATE_NO_WINDOW`），直接使用系统自带 Python 3.7+ 与 `python3-requests`（不依赖仓库里的 `_vendor/`，因为其中的 requests 需要 Python 3.10+）。
+
+- 仅当 `wlan0` 的 SSID 为 `web.wlan.bjtu` 时工作（`iwgetid` / `wpa_cli` 检测）；
+- 通过原始 UDP 向校园 DNS 解析百度 IP，直连探测真实页面，识别“门户注销页但网关仍劫持”的假在线；
+- 解析重定向中的 `wlan_user_ip` / `wlan_user_mac` / `wlan_ac_ip`，调用 eportal 接口完成认证（含 IP conflict 清理旧会话）；
+- `session.trust_env = False`，不受系统 `http_proxy` 等环境变量影响；
+- `flock` 单实例；异常不主动注销、退避重试；日志写入 `autologin.log`（自动轮转）。
+
+### 树莓派部署（上电自启动 + 自动连 WiFi）
+
+先让树莓派有本仓库代码（拷贝目录或 `git clone` 到如 `/home/usr/BJTU-Network-autologin`），然后：
+
+```bash
+cd /home/usr/BJTU-Network-autologin
+sudo bash install_pi.sh
+```
+
+安装脚本会：
+1. 若没有 `credentials.json`，交互式输入学号/密码并写入（`chmod 600`）；
+2. 在 `/etc/wpa_supplicant/wpa_supplicant.conf` 中确保存在开放的 `web.wlan.bjtu` 网络配置，`country=CN`，并 `rfkill unblock wifi`；
+3. 生成并启用 systemd 服务 `bjtu-autologin`（`Restart=always`），`systemctl enable` 实现开机自启；同时确保 `dhcpcd` 开机启用，由系统自带的 `wpa_supplicant` + `dhcpcd` 在上电后自动连接 WiFi。
+
+常用命令：
+
+```bash
+# 单次探测/认证（调试用）
+sudo python3 autologin_pi.py --once
+# 查看日志
+tail -f autologin.log
+# 服务状态 / 重启
+systemctl status bjtu-autologin
+sudo systemctl restart bjtu-autologin
+# 卸载服务
+sudo bash install_pi.sh --uninstall
+```
+
+注意：树莓派上电后必须能直接接入校园网（`wlan0` 连 `web.wlan.bjtu`），认证才会作用于树莓派自身；如果只是接在别的电脑的 ICS/代理后面，是没法给树莓派自己完成 Portal 认证的。
+
