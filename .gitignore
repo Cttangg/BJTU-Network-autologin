@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+autologin.log
+worker-console.log
+log/
+backup/
+credentials.json

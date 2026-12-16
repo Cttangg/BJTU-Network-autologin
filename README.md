@@ -58,3 +58,47 @@ crontab -e
 */1 * * * * bash /home/bjtu/check_login.sh
 ```
 
+
+
+## 4. Windows 无线认证 V2（web.wlan.bjtu）
+
+`autologin.pyw` 是针对无线 `web.wlan.bjtu` 的 Windows 版脚本，解决“门户显示注销页但网关仍拦截流量”的假在线问题。
+
+特点：
+- 仅当 SSID 为 `web.wlan.bjtu` 时工作，其他网络自动暂停；
+- 通过 `IP_UNICAST_IF` 把认证和探测绑定到物理 WLAN 网卡，绕过 Clash/VPN 等 TUN 与系统代理干扰；
+- 使用原始 UDP 向校园 DNS（`202.112.144.246` / `202.112.144.236`）解析 `www.baidu.com`，直接请求百度真实页面判断是否被 Portal 劫持；
+- 被劫持时从重定向地址解析 `wlan_user_ip`、`wlan_user_mac`、`wlan_ac_ip`，调用 eportal 接口完成无线网关认证（含 IP conflict 时清理旧会话）；
+- 认证失败或探测异常不会主动注销账号，写入 `autologin.log` 后稍后重试；
+- `_vendor/` 内置 requests 等依赖，无需额外 `pip install`。
+
+### 配置凭据
+
+不要直接修改脚本写死账号密码。任选一种方式：
+
+1. 在脚本同目录创建 `credentials.json`（已加入 `.gitignore`）：
+
+```json
+{
+  "user_account": "你的学号或工号",
+  "user_password": "你的密码"
+}
+```
+
+2. 或设置环境变量 `BJTU_USER_ACCOUNT` / `BJTU_USER_PASSWORD`（优先级高于 `credentials.json`）。
+
+### 运行与自启
+
+```powershell
+# 前台运行（调试用，日志同时写入 autologin.log）
+python autologin.pyw
+
+# 注册登录时自启的计划任务（需管理员 PowerShell）
+powershell -ExecutionPolicy Bypass -File .\install_task.ps1
+
+# 移除计划任务
+powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Uninstall
+```
+
+`test.bat` 可用 `python.exe` 启动脚本并把控制台输出写入 `worker-console.log`。
+
