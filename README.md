@@ -144,3 +144,49 @@ sudo bash install_pi.sh --uninstall
 
 注意：树莓派上电后必须能直接接入校园网（`wlan0` 连 `web.wlan.bjtu`），认证才会作用于树莓派自身；如果只是接在别的电脑的 ICS/代理后面，是没法给树莓派自己完成 Portal 认证的。
 
+
+
+## 6. V4 跨平台统一版（Windows + Linux，推荐）
+
+`autologin_v4.py` 是 Windows / Linux 共用的重写版：**只依赖 Python 3.7+ 标准库**（不需要 `requests`、不需要 `_vendor/`、不需要 `pip install`），默认策略为 **有线优先、无线兜底**。
+
+### 运行逻辑
+
+1. 每一轮先检测物理有线网卡（Linux `/sys/class/net/eth*`，Windows `Get-NetAdapter -Physical`）：网卡 UP 且带 IPv4，并且经该网卡能访问校园门户 `10.10.42.3` / `10.10.43.3` → 视为“有线连接校园 web”，**优先使用有线**；
+2. 有线可用时：原始 UDP 向校园 DNS 查询 `www.baidu.com` 真实 IP，直连百度页面判断是否被 Portal 劫持；劫持则调用 eportal 登录（若重定向带 `wlan_user_ip/mac/ac` 上下文则一并携带，否则走通用账号密码登录；`IP conflict` 先清理旧会话再重试）；
+3. 有线不可用 / 未接校园网时进入无线模式：若未连接 `web.wlan.bjtu`，尝试自动连接（Linux：`rfkill unblock wifi` + `ip link set wlan0 up` + `wpa_cli reconfigure` + `dhcpcd wlan0`；Windows：`netsh wlan connect name=web.wlan.bjtu`）；连上后同样做真实外网探测，劫持时解析 WLAN 上下文并认证；
+4. 网卡绑定：Windows 用 `IP_UNICAST_IF` 绑定所选网卡；Linux root 用 `SO_BINDTODEVICE`（非 root 仅在默认路由所在网卡上工作，建议用 root/systemd）；
+5. 定时策略：探测正常 60s、劫持后 5s（登录冷却 60s）、异常 15s、心跳 30min；异常只记录类型、不主动注销；日志写入同目录 `autologin.log`（自动轮转）。
+
+### Windows 使用（需 Python 3.7+，暂无免 Python exe 兜底）
+
+1. 安装 Python 3.7 或更高版本（安装时勾选 Add Python to PATH）；
+2. 右键 `install.bat` 运行（会自动请求管理员权限）：
+   - 自动寻找 `pythonw.exe`（`BJTU_PYTHONW` → PATH → `py -3` → 注册表 PythonCore → 常见安装目录）；
+   - 若无 `credentials.json`，交互输入学号/密码并写入（限制为当前用户可读）；也支持预先放好 `credentials.json`；
+   - 通过 `netsh wlan add profile` 添加开放的 `web.wlan.bjtu` WiFi 配置（自动连接）；
+   - 注册计划任务 `BJTU-Autologin`（当前用户登录时启动，失败自动重启；注册失败回退启动文件夹快捷方式），并立即启动；
+3. 卸载：右键运行 `uninstall.bat`（停止 V4 进程并移除任务/快捷方式，保留凭据与 WiFi 配置）；
+4. 调试：`python autologin_v4.py --once`，日志见同目录 `autologin.log`。
+
+### Linux / 树莓派使用
+
+```bash
+sudo bash install.sh      # 安装并启用 systemd 服务 bjtu-autologin（开机自启）
+sudo bash uninstall.sh    # 停止并移除服务
+sudo python3 autologin_v4.py --once   # 单次调试
+```
+
+`install.sh` 仅检查 Python 3.7+ 与系统网络工具（`wpa_cli/iwgetid/rfkill/ip/dhcpcd`），写入/保留 `credentials.json`，确保 `/etc/wpa_supplicant/wpa_supplicant.conf` 含 `web.wlan.bjtu` 且 `country=CN`，`rfkill unblock wifi`，生成 `bjtu-autologin.service`。
+
+### 环境变量（可选）
+
+| 变量 | 说明 |
+|---|---|
+| `BJTU_USER_ACCOUNT` / `BJTU_USER_PASSWORD` | 覆盖 `credentials.json` 的凭据 |
+| `BJTU_SSID` | 目标无线 SSID，默认 `web.wlan.bjtu` |
+| `BJTU_WLAN_IFACE` | Linux 指定无线网卡（默认自动找 `wlan*`） |
+| `BJTU_LOG` / `BJTU_LOCK` | 调试用日志/锁文件路径覆盖 |
+
+> 之前装过 V2/V3 的用户请先卸载旧的自启项（旧启动快捷方式、旧计划任务/`bjtu-autologin.service`）再安装 V4，避免两个实例同时运行。
+
