@@ -104,13 +104,20 @@ USER_ACCOUNT, USER_PASSWORD = load_credentials()
 
 
 def log(message):
+    # Keep each event on one line, including on non-UTF8 consoles and in journald.
+    message = ' '.join(mask_text(message).split())[:512]
     try:
         if LOG.exists() and LOG.stat().st_size > 1024 * 1024:
-            LOG.replace(LOG.with_suffix('.log.old'))
-        with LOG.open('a', encoding='utf-8') as stream:
+            LOG.replace(LOG.with_name(LOG.name + '.old'))
+        with LOG.open('a', encoding='utf-8', errors='replace') as stream:
             stream.write(time.strftime('%Y-%m-%d %H:%M:%S ') + message + '\n')
-    except OSError:
+    except (OSError, ValueError):
         pass
+    if not IS_WINDOWS and os.getenv('JOURNAL_STREAM') and sys.stdout is not None:
+        try:
+            print(message, flush=True)
+        except (OSError, ValueError):
+            pass
 
 
 def run_command(args, timeout=8, *, success_only=False):
@@ -374,16 +381,6 @@ def mask_text(text):
     return text
 
 
-def log_result(kind, path, result, context=None):
-    message = mask_text(result.get('msg', ''))
-    if context:
-        extra = 'ip=%s ac=%s' % (context['ip'], context['ac'])
-    else:
-        extra = 'iface=%s' % path['iface']
-    log('eportal 认证(%s) %s result=%s msg=%s' %
-        (kind, extra, result.get('result'), message[:200]))
-
-
 def captive_context(response, own_ip):
     text = response.text
     candidates = [response.headers.get('Location', '')]
@@ -455,7 +452,8 @@ def login_wireless(path, context):
                     cleared = http_request('GET', 'https://' + portal + '/drcom/logout?callback=jsonpReturn',
                                            path=path, headers={'Host': 'login.bjtu.edu.cn'}, timeout=5)
                     cleanup = parse_result(cleared)
-                    log('无线认证 IP 冲突，清理当前 IP 旧会话 result=%s' % cleanup.get('result'))
+                    ok = cleanup.get('result') in (1, '1', 'ok')
+                    log('无线认证 IP 冲突，旧会话清理' + ('成功' if ok else '未确认'))
                 except ssl.SSLCertVerificationError:
                     raise
                 except Exception:
@@ -463,12 +461,11 @@ def login_wireless(path, context):
                 time.sleep(3)
                 response = http_request('GET', api, path=path, headers=headers, timeout=6)
                 result = parse_result(response)
-            log_result('WLAN上下文', path, result, context)
             return accepted(result)
         except (AuthRejected, ssl.SSLCertVerificationError):
             raise
         except NetError as exc:
-            log('认证接口连接异常: %s' % exc)
+            log('无线认证接口连接异常 %s' % type(exc.__cause__ or exc).__name__)
         except (ValueError, SyntaxError) as exc:
             raise AuthRejected('invalid portal response') from exc
     raise AuthRejected('portal unavailable')
@@ -568,6 +565,7 @@ class AutoLogin:
         self.dns_cache = {}
         self.current_key = None
         self.last_state = None
+        self.notice_times = {}
         self.adapters_cache = (0.0, None)
         self.native_wifi_retry = 0.0
         self.last_suspend = None
@@ -590,6 +588,13 @@ class AutoLogin:
         if state != self.last_state:
             log(state)
             self.last_state = state
+
+    def notice(self, event, message):
+        # Limit recurring operational warnings without suppressing state transitions.
+        now = time.monotonic()
+        if now >= self.notice_times.get(event, 0):
+            log(message)
+            self.notice_times[event] = now + 300
 
     def check_resume(self, startup=False):
         previous = self.last_suspend
@@ -627,8 +632,8 @@ class AutoLogin:
         if windows_native is not None:
             try:
                 adapters = windows_native.adapters()
-            except (OSError, ValueError, AttributeError):
-                pass
+            except (OSError, ValueError, AttributeError) as exc:
+                self.notice('adapters', '网卡查询失败，改用 PowerShell (%s)' % type(exc).__name__)
             else:
                 # Share one snapshot within a pass, refresh before the next 5 s poll.
                 self.adapters_cache = (now + 1, adapters)
@@ -821,7 +826,8 @@ class AutoLogin:
             if windows_native is not None and time.monotonic() >= self.native_wifi_retry:
                 try:
                     return windows_native.current_ssid(iface)
-                except (OSError, ValueError, AttributeError):
+                except (OSError, ValueError, AttributeError) as exc:
+                    self.notice('ssid', '无线状态查询失败，改用 netsh (%s)' % type(exc).__name__)
                     self.native_wifi_retry = time.monotonic() + 30
             out = run_command(['netsh', 'wlan', 'show', 'interfaces'], timeout=8)
             blocks = re.split(r'\r?\n\s*\r?\n', out)
@@ -1068,11 +1074,11 @@ class AutoLogin:
             now = time.monotonic()
             if now >= self.next_wifi_attempt:
                 self.next_wifi_attempt = now + WIFI_CONNECT_COOLDOWN
-                log('尝试自动连接无线 %s（当前 SSID=%s）' % (TARGET_SSID, ssid or '未连接'))
+                self.notice('wifi', '尝试自动连接校园无线 ' + iface)
                 if self.connect_wifi(iface) and self.mode == 'auto' and self.prefer_wired:
                     self.wifi_request = (iface, time.monotonic() + WIFI_CONNECT_COOLDOWN)
                 self.next_probe = 0.0
-            self.set_state('等待连接 %s' % TARGET_SSID)
+            self.set_state('等待校园无线连接 ' + iface)
             return None
         path = {'kind': 'wireless', 'iface': iface, 'ifindex': wlan.get('ifindex'), 'ip': ''}
         if self.can_bind:
@@ -1083,7 +1089,7 @@ class AutoLogin:
                 return None
             path['ip'] = linux_iface_ipv4(iface)
         if not path['ip']:
-            self.set_state('已连接 %s，等待获取 IPv4 地址' % TARGET_SSID)
+            self.set_state('已连接校园无线，等待获取 IPv4 地址 ' + iface)
             # Do not restart association while DHCP is still negotiating.
             if connect and not IS_WINDOWS:
                 now = time.monotonic()
@@ -1245,13 +1251,14 @@ class AutoLogin:
         self.wired_cache.pop(key, None)
         self.pending[key] = time.monotonic()
         self.next_probe = self.pending[key] + VERIFY_DELAYS[0]
-        log('已提交认证，等待网关放行 ' + path['iface'])
+        log('认证已受理，等待网关放行 ' + path['iface'])
         return State.PENDING
 
     def on_healthy(self, path, now):
         key = path_key(path)
         self.failures.pop(key, None)
         if path['kind'] == 'wireless':
+            self.notice_times.pop('wifi', None)
             self.preferred = key
         if key not in self.heartbeat or now - self.heartbeat[key] >= HEARTBEAT_INTERVAL:
             log('外网直连验证通过 %s iface=%s ip=%s' %
@@ -1267,13 +1274,12 @@ class AutoLogin:
             log('未配置账号密码：请设置环境变量 BJTU_USER_ACCOUNT/BJTU_USER_PASSWORD 或创建 credentials.json')
             return 2
         once = '--once' in sys.argv
-        user = os.environ.get('USER', os.environ.get('USERNAME', '?'))
         if self.mode not in ('auto', 'wired', 'wireless'):
             log('BJTU_MODE 无效，暂停认证；请设置 auto、wired 或 wireless 后重启')
             if once:
                 return 2
-        log('BJTU 自动登录 V4.2-dev 启动 PID=%s user=%s os=%s mode=%s auto_wifi=%s' %
-            (os.getpid(), user, 'windows' if IS_WINDOWS else 'linux', self.mode,
+        log('BJTU 自动登录 V4.2-dev 启动 PID=%s os=%s mode=%s auto_wifi=%s' %
+            (os.getpid(), 'windows' if IS_WINDOWS else 'linux', self.mode,
              self.auto_wifi and self.mode in ('auto', 'wireless')))
         starting = not once
         while True:
@@ -1310,7 +1316,7 @@ class AutoLogin:
                     return 0 if status == State.ONLINE else 4
                 time.sleep(CHECK_INTERVAL)
             except Exception as exc:
-                log('网络检测异常: %s；不主动注销，稍后重试' % type(exc).__name__)
+                self.notice('loop', '网络检测异常 %s，稍后重试' % type(exc).__name__)
                 self.dns_cache = {}
                 self.current_key = None
                 if once:
