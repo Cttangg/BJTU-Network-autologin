@@ -62,6 +62,22 @@ _alias_luid = _function(_ip, 'ConvertInterfaceAliasToLuid', C.c_wchar_p, C.POINT
 _luid_guid = _function(_ip, 'ConvertInterfaceLuidToGuid', C.POINTER(U64), C.POINTER(GUID))
 
 
+@lru_cache(maxsize=1)
+def _clocks():
+    kernel = C.WinDLL('kernel32.dll')
+    return (_function(kernel, 'GetTickCount64', result=U64),
+            _function(kernel, 'QueryUnbiasedInterruptTime', C.POINTER(U64)))
+
+
+def suspended_seconds():
+    """Time spent suspended since boot, independent of wall-clock corrections."""
+    ticks, working_time = _clocks()
+    active = U64()
+    if working_time(C.byref(active)):
+        return ticks() / 1000 - active.value / 10_000_000
+    return None
+
+
 def _rows(query, row, *args):
     table = PTR()
     _check(query(*args, C.byref(table)))

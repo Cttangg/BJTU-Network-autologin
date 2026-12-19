@@ -59,6 +59,7 @@ WIRED_IFACE_ENV = os.environ.get('BJTU_WIRED_IFACE', '').strip()
 LINUX_BIN_DIRS = ('/sbin', '/usr/sbin', '/usr/bin', '/bin', '/usr/local/sbin', '/usr/local/bin')
 
 CHECK_INTERVAL = 5
+WIRED_ADDRESS_WAIT = 20
 ERROR_INTERVAL = 15
 HEARTBEAT_INTERVAL = 1800
 PROBE_INTERVAL = 60
@@ -513,7 +514,7 @@ def linux_route_dev(target):
 
 
 def valid_ipv4(address):
-    return bool(address) and not address.startswith('169.254.')
+    return bool(address) and address != '0.0.0.0' and not address.startswith('169.254.')
 
 
 def source_ip_for_path(path):
@@ -538,6 +539,17 @@ def path_key(path):
     return (path['kind'], path['iface'], path['ip'])
 
 
+def suspended_seconds():
+    try:
+        if IS_WINDOWS:
+            return windows_native.suspended_seconds() if windows_native is not None else None
+        if hasattr(time, 'CLOCK_BOOTTIME'):
+            return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
 class AutoLogin:
     def __init__(self):
         self.mode = os.getenv('BJTU_MODE', 'auto').strip().lower()
@@ -558,6 +570,10 @@ class AutoLogin:
         self.last_state = None
         self.adapters_cache = (0.0, None)
         self.native_wifi_retry = 0.0
+        self.last_suspend = None
+        self.settle_until = 0.0
+        self.address_deadline = None
+        self.fast_probe_until = 0.0
         self.wired_cache = {}
         self.failures = {}
         self.wired_retry = {}
@@ -574,6 +590,34 @@ class AutoLogin:
         if state != self.last_state:
             log(state)
             self.last_state = state
+
+    def check_resume(self, startup=False):
+        previous = self.last_suspend
+        current = suspended_seconds()
+        if current is not None:
+            self.last_suspend = current
+        # A slow request or an NTP adjustment must not look like a wake.
+        if not startup and (previous is None or current is None or current - previous < 1):
+            return
+        now = time.monotonic()
+        if IS_WINDOWS:
+            self.settle_until = now + CHECK_INTERVAL
+        self.fast_probe_until = now + WIRED_ADDRESS_WAIT
+        if startup:
+            return
+        log('系统已唤醒，重新检查网卡和联网状态')
+        self.adapters_cache = (0.0, None)
+        self.native_wifi_retry = 0.0
+        self.address_deadline = None
+        self.next_probe = self.next_wifi_attempt = self.dhcp_wait = 0.0
+        self.current_key = self.return_key = self.wifi_request = None
+        self.wired_cache.clear()
+        self.dns_cache.clear()
+        self.heartbeat.clear()
+        self.wired_retry.clear()
+        self.failures.clear()
+        self.unknown.clear()
+        # Preserve pending gateway verification, credential blocks and login backoff.
 
     def windows_adapters(self):
         now = time.monotonic()
@@ -668,6 +712,7 @@ class AutoLogin:
         if self.mode not in ('auto', 'wired'):
             return candidates
         if IS_WINDOWS:
+            waiting_for_address = False
             for adapter in self.windows_adapters():
                 if not adapter.get('iface') or adapter.get('status', '').lower() != 'up':
                     continue
@@ -682,10 +727,15 @@ class AutoLogin:
                 path = {'kind': 'wired', 'iface': adapter['iface'],
                         'ifindex': adapter.get('ifindex'), 'ip': ''}
                 address = source_ip_for_path(path)
-                if not address:
+                if not valid_ipv4(address):
+                    waiting_for_address = True
                     continue
                 path['ip'] = address
                 self.consider_wired(path, candidates, adapter)
+            if not waiting_for_address or candidates:
+                self.address_deadline = None
+            elif self.address_deadline is None:
+                self.address_deadline = time.monotonic() + WIRED_ADDRESS_WAIT
             return candidates
         base = '/sys/class/net'
         try:
@@ -729,8 +779,10 @@ class AutoLogin:
         key = path_key(path)
         now = time.monotonic()
         cached = self.wired_cache.get(key)
-        if not refresh and cached and now - cached[1] < 60:
-            return cached[0]
+        if not refresh and cached:
+            ttl = CHECK_INTERVAL if cached[0] is None and cached[1] < self.fast_probe_until else 60
+            if now - cached[1] < ttl:
+                return cached[0]
         result = None
         for portal in PORTALS:
             try:
@@ -950,6 +1002,12 @@ class AutoLogin:
 
     def choose_path(self):
         candidates = self.wired_candidates()
+        if candidates:
+            self.settle_until = 0.0
+        elif self.mode == 'auto':
+            # Discard stale portal and switch decisions even if DHCP reuses the IP.
+            self.wired_cache.clear()
+            self.return_key = None
         restored = self.wired_return(candidates)
         if restored:
             return restored
@@ -979,7 +1037,15 @@ class AutoLogin:
                 return candidate
         allow_wifi = not candidates or any(
             self.wired_retry.get(path_key(c), 0) > time.monotonic() for c in candidates)
-        return self.wifi_path(connect=allow_wifi and not self.has_other_gateway)
+        connect = allow_wifi and not self.has_other_gateway
+        if connect and self.mode == 'auto' and self.auto_wifi:
+            now = time.monotonic()
+            if self.address_deadline is not None and now < self.address_deadline:
+                self.set_state('有线已连接，等待获取 IPv4 地址')
+                connect = False
+            elif now < self.settle_until:
+                connect = False
+        return self.wifi_path(connect=connect)
 
     def wifi_path(self, connect):
         if self.mode not in ('auto', 'wireless'):
@@ -1209,8 +1275,11 @@ class AutoLogin:
         log('BJTU 自动登录 V4.2-dev 启动 PID=%s user=%s os=%s mode=%s auto_wifi=%s' %
             (os.getpid(), user, 'windows' if IS_WINDOWS else 'linux', self.mode,
              self.auto_wifi and self.mode in ('auto', 'wireless')))
+        starting = not once
         while True:
             try:
+                self.check_resume(startup=starting)
+                starting = False
                 path = self.choose_path()
                 if not path:
                     self.current_key = None
