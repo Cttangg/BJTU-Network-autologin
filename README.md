@@ -1,192 +1,108 @@
 # BJTU-Network-autologin
-北京交通大学校园网自动登录脚本，适用于local.bjtu.edu.cn和web.bjtu.edu.cn。| Beijing Jiaotong University EDU network automatic login script for local.bjtu.edu.cn and web.bjtu.edu.cn.
 
-## 1.工作原理
+北京交通大学校园网自动登录脚本，适用于有线网及 `web.wlan.bjtu` 无线网。 | Automatic login for the wired and wireless campus networks at Beijing Jiaotong University.
 
-- 使用while循环语句，控制脚本始终在运行；
-- 每次while循环都会发送请求访问`10.10.42.3`登录页，判断当前页面是否为"注销页"。若是"注销页"，说明账号已成功登录，联网正常，则等待5秒后结束本次循环；若不是"注销页"，说明当前未登录或已掉线，则立即发送请求登录账号联网。
+## 1.项目目的
 
+电脑开机后，或是校园网掉线后，往往需要打开浏览器重新登录。对于放在宿舍的电脑、实验室的服务器和树莓派等设备，掉线后可能连远程登录都成了问题。
 
+本脚本用来完成网页认证。第一次安装时填好学号（或工号）和密码，以后由脚本在后台检查网络，需要时自动登录。
 
-## 2.PC使用教程
+本脚本不会收集上传使用者的个人信息。
+## 2.网络情况
 
-创建目录并克隆本仓库代码
+- 有线网。宿舍网口一般通过 DHCP 分配 `172.*` 的 IPv4 地址，登录页为 `10.10.42.3` 或 `10.10.43.3`。仅凭 IP 地址不能判断是否接入了校园网，还要检查登录页。
+- 无线网。连接 `web.wlan.bjtu` 后，即使电脑显示 WiFi 已连接，也需要ePortal网页认证。有线和无线的登录方法不同。
+- 其他网络。连上非校园网无线网络后，脚本默认保留当前连接。`192.168.*` 的有线地址不参与校园网认证。
 
-```shell
-mkdir -p /home/bjtu  # 递归创建目录
-cd /home/bjtu/  # 进入目录
-git clone https://github.com/Allenpandas/BJTU-Network-autologin
-```
+## 3.使用教程
 
-打开autologin.py文件，在user处填写学号（或工号）、在password处填写密码，然后保存autologin.py文件。
+Windows 和 Linux 使用同一个 `autologin_v4.py`，需要 Python 3.7 或更高版本，无需另外安装 Python 包。请下载完整仓库，保留脚本同目录下的中间证书 `bjtu-intermediate.pem`。
 
-```python
-# 校园网登录页
-schoolWebURL = 'http://10.10.42.3'  # 10.10.43.3或者10.10.42.3
-# 校园网登录的账号（一般是学号或者工号）
-user = ''
-# 校园网登录的密码
-password = ''
-```
+以前装过旧版的用户，请先停用原来的定时任务、启动项或服务，以免两个版本同时运行。
 
-执行python脚本
+### 3.1 Windows
 
-```shell
-# 执行python脚本
-python3 autologin.py
-```
+1. 安装 [Python](https://www.python.org/downloads/)，安装时勾选 `Add Python to PATH`。
+2. 解压下载的文件，双击 `install.bat`，按提示输入学号（或工号）和密码。
+3. 安装完成后脚本立即运行。以后登录 Windows 时由计划任务 `BJTU-Autologin` 调用 `pythonw.exe`，不显示命令行窗口。
 
+在资源管理器地址栏输入 `%LOCALAPPDATA%\BJTU-Autologin` 可打开安装目录。双击 `uninstall.bat` 停止脚本并取消自启。
 
+### 3.2 Linux 服务器及树莓派
 
-## 3.服务器持久化教程
-
-将`check_login.sh`文件放在服务器的/home/bjtu/目录下
-
-```
-mv ./check_login.sh /home/bjtu/check_login.sh
-```
-
-编辑定时任务
+适用于使用 systemd 的系统。以 Debian、Ubuntu 为例，先装好 Python 3 和 Git，再执行
 
 ```shell
-crontab -e
+git clone https://github.com/Cttangg/BJTU-Network-autologin.git
+cd BJTU-Network-autologin
+sudo bash install.sh
 ```
 
-设置定时任务，1分钟检查1次脚本执行情况
+按提示输入账号密码。安装脚本会尝试通过 apt 补齐缺少的网络工具，并注册 `bjtu-autologin` 服务。以后开机即可运行，不需要登录桌面。
+
+如果树莓派已经配好无线网，或只打算使用有线网，可将上面的安装命令换成下面这条，保留已有的无线配置。
 
 ```shell
-*/1 * * * * bash /home/bjtu/check_login.sh
+sudo BJTU_KEEP_NETWORK=1 bash install.sh
 ```
 
-
-
-## 4. Windows 无线认证 V2（web.wlan.bjtu）
-
-`autologin.pyw` 是针对无线 `web.wlan.bjtu` 的 Windows 版脚本，解决“门户显示注销页但网关仍拦截流量”的假在线问题。
-
-特点：
-- 仅当 SSID 为 `web.wlan.bjtu` 时工作，其他网络自动暂停；
-- 通过 `IP_UNICAST_IF` 把认证和探测绑定到物理 WLAN 网卡，绕过 Clash/VPN 等 TUN 与系统代理干扰；
-- 使用原始 UDP 向校园 DNS（`202.112.144.246` / `202.112.144.236`）解析 `www.baidu.com`，直接请求百度真实页面判断是否被 Portal 劫持；
-- 被劫持时从重定向地址解析 `wlan_user_ip`、`wlan_user_mac`、`wlan_ac_ip`，调用 eportal 接口完成无线网关认证（含 IP conflict 时清理旧会话）；
-- 认证失败或探测异常不会主动注销账号，写入 `autologin.log` 后稍后重试；
-- `_vendor/` 内置 requests 等依赖，无需额外 `pip install`。
-
-### 配置凭据
-
-不要直接修改脚本写死账号密码。任选一种方式：
-
-1. 在脚本同目录创建 `credentials.json`（已加入 `.gitignore`）：
-
-```json
-{
-  "user_account": "你的学号或工号",
-  "user_password": "你的密码"
-}
-```
-
-2. 或设置环境变量 `BJTU_USER_ACCOUNT` / `BJTU_USER_PASSWORD`（优先级高于 `credentials.json`）。
-
-### 运行与自启
-
-```powershell
-# 前台运行（调试用，日志同时写入 autologin.log）
-python autologin.pyw
-
-# 注册登录时自启的计划任务（需管理员 PowerShell）
-powershell -ExecutionPolicy Bypass -File .\install_task.ps1
-
-# 移除计划任务
-powershell -ExecutionPolicy Bypass -File .\install_task.ps1 -Uninstall
-```
-
-`test.bat` 可用 `python.exe` 启动脚本并把控制台输出写入 `worker-console.log`。
-
-
-
-## 5. Linux / 树莓派认证 V3（web.wlan.bjtu）
-
-`autologin_pi.py` 是面向树莓派 / Debian 的 Linux 版脚本（V3），逻辑与 V2 一致，但去掉了所有 Windows 专用 API（`iphlpapi`、`IP_UNICAST_IF`、`netsh`、`CREATE_NO_WINDOW`），直接使用系统自带 Python 3.7+ 与 `python3-requests`（不依赖仓库里的 `_vendor/`，因为其中的 requests 需要 Python 3.10+）。
-
-- 仅当 `wlan0` 的 SSID 为 `web.wlan.bjtu` 时工作（`iwgetid` / `wpa_cli` 检测）；
-- 通过原始 UDP 向校园 DNS 解析百度 IP，直连探测真实页面，识别“门户注销页但网关仍劫持”的假在线；
-- 解析重定向中的 `wlan_user_ip` / `wlan_user_mac` / `wlan_ac_ip`，调用 eportal 接口完成认证（含 IP conflict 清理旧会话）；
-- `session.trust_env = False`，不受系统 `http_proxy` 等环境变量影响；
-- `flock` 单实例；异常不主动注销、退避重试；日志写入 `autologin.log`（自动轮转）。
-
-### 树莓派部署（上电自启动 + 自动连 WiFi）
-
-先让树莓派有本仓库代码（拷贝目录或 `git clone` 到如 `/home/usr/BJTU-Network-autologin`），然后：
-
-```bash
-cd /home/usr/BJTU-Network-autologin
-sudo bash install_pi.sh
-```
-
-安装脚本会：
-1. 若没有 `credentials.json`，交互式输入学号/密码并写入（`chmod 600`）；
-2. 在 `/etc/wpa_supplicant/wpa_supplicant.conf` 中确保存在开放的 `web.wlan.bjtu` 网络配置，`country=CN`，并 `rfkill unblock wifi`；
-3. 生成并启用 systemd 服务 `bjtu-autologin`（`Restart=always`），`systemctl enable` 实现开机自启；同时确保 `dhcpcd` 开机启用，由系统自带的 `wpa_supplicant` + `dhcpcd` 在上电后自动连接 WiFi。
-
-常用命令：
-
-```bash
-# 单次探测/认证（调试用）
-sudo python3 autologin_pi.py --once
-# 查看日志
-tail -f autologin.log
-# 服务状态 / 重启
+```shell
+# 查看运行状态
 systemctl status bjtu-autologin
-sudo systemctl restart bjtu-autologin
-# 卸载服务
-sudo bash install_pi.sh --uninstall
+
+# 查看日志
+sudo tail -f /opt/bjtu-autologin/autologin.log
+
+# 停止服务并取消开机自启
+sudo bash uninstall.sh
 ```
 
-注意：树莓派上电后必须能直接接入校园网（`wlan0` 连 `web.wlan.bjtu`），认证才会作用于树莓派自身；如果只是接在别的电脑的 ICS/代理后面，是没法给树莓派自己完成 Portal 认证的。
+### 3.3 修改账号密码
 
+安装目录下的 `credentials.json` 以明文保存账号密码，请勿上传或分享。重复安装会保留原来的账号密码。修改 `user_account` 和 `user_password` 后，Windows 用户可注销并重新登录，Linux 用户执行 `sudo systemctl restart bjtu-autologin`。
 
+卸载脚本会保留安装目录、凭据、日志及 WiFi 配置。转交设备前请自行清理。
 
-## 6. V4 跨平台统一版（Windows + Linux，推荐）
+## 4.处理逻辑
 
-`autologin_v4.py` 是 Windows / Linux 共用的重写版：**只依赖 Python 3.7+ 标准库**（不需要 `requests`、不需要 `_vendor/`、不需要 `pip install`），默认策略为 **有线优先、无线兜底**。
+1. 脚本循环检查网卡及 IP 地址。正常联网时每隔约 60 秒检查一次外网，已联网就不重复登录。
+2. 有线网：若校园网门户显示“上网登录页”，则通过 HTTPS 向 `/drcom/login` 提交认证。若显示“注销页”，则继续检查能否访问外网。
+3. 无线网：从登录跳转地址中取得 IP、MAC 和 AC 地址，核对本机 IP 后通过 ePortal 认证。认证成功后再检查外网是否已经放行。
+4. 拔掉网线后，如果没有连接其他 WiFi，脚本会尝试连接校园 WiFi。插回网线后，只有校园有线已登录且间隔至少 20 秒两次验证通过，才断开由脚本自动连接的校园 WiFi。
+5. 门户明确提示账号或密码错误时，脚本暂停认证。请查看安装目录下的 `autologin.log`，修改凭据后重启脚本。
 
-### 运行逻辑
+## 5.高级功能
 
-1. 每一轮先检测物理有线网卡（Linux `/sys/class/net/eth*`，Windows `Get-NetAdapter -Physical`）：网卡 UP 且带 IPv4，并且经该网卡能访问校园门户 `10.10.42.3` / `10.10.43.3` → 视为“有线连接校园 web”，**优先使用有线**；
-2. 有线可用时：原始 UDP 向校园 DNS 查询 `www.baidu.com` 真实 IP，直连百度页面判断是否被 Portal 劫持；劫持则调用 eportal 登录（若重定向带 `wlan_user_ip/mac/ac` 上下文则一并携带，否则走通用账号密码登录；`IP conflict` 先清理旧会话再重试）；
-3. 有线不可用 / 未接校园网时进入无线模式：若未连接 `web.wlan.bjtu`，尝试自动连接（Linux：`rfkill unblock wifi` + `ip link set wlan0 up` + `wpa_cli reconfigure` + `dhcpcd wlan0`；Windows：`netsh wlan connect name=web.wlan.bjtu`）；连上后同样做真实外网探测，劫持时解析 WLAN 上下文并认证；
-4. 网卡绑定：Windows 用 `IP_UNICAST_IF` 绑定所选网卡；Linux root 用 `SO_BINDTODEVICE`（非 root 仅在默认路由所在网卡上工作，建议用 root/systemd）；
-5. 定时策略：探测正常 60s、劫持后 5s（登录冷却 60s）、异常 15s、心跳 30min；异常只记录类型、不主动注销；日志写入同目录 `autologin.log`（自动轮转）。
+一般情况下不需要修改。使用多张网卡或需要自行管理网络时，可设置以下环境变量。
 
-### Windows 使用（需 Python 3.7+，暂无免 Python exe 兜底）
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `BJTU_MODE` | `auto` | `wired` 只认证有线网，`wireless` 只认证无线网 |
+| `BJTU_WIRED_IFACE` | 自动选择 | 指定有线网卡，如 `以太网 2`、`eth0` |
+| `BJTU_WLAN_IFACE` | 自动选择 | 指定无线网卡，如 `WLAN`、`wlan1` |
+| `BJTU_AUTO_CONNECT_WIFI` | `1` | 设为 `0` 后只认证已连接的校园 WiFi |
+| `BJTU_PREFER_WIRED` | `1` | 设为 `0` 后有线恢复时保留无线连接，适合通过无线 SSH 调试 |
+| `BJTU_FORCE_WIFI` | `0` | 设为 `1` 允许主动从其他 WiFi 切换到校园 WiFi |
 
-1. 安装 Python 3.7 或更高版本（安装时勾选 Add Python to PATH）；
-2. 右键 `install.bat` 运行（会自动请求管理员权限）：
-   - 自动寻找 `pythonw.exe`（`BJTU_PYTHONW` → PATH → `py -3` → 注册表 PythonCore → 常见安装目录）；
-   - 若无 `credentials.json`，交互输入学号/密码并写入（限制为当前用户可读）；也支持预先放好 `credentials.json`；
-   - 通过 `netsh wlan add profile` 添加开放的 `web.wlan.bjtu` WiFi 配置（自动连接）；
-   - 注册计划任务 `BJTU-Autologin`（当前用户登录时启动，失败自动重启；注册失败回退启动文件夹快捷方式），并立即启动；
-3. 卸载：右键运行 `uninstall.bat`（停止 V4 进程并移除任务/快捷方式，保留凭据与 WiFi 配置）；
-4. 调试：`python autologin_v4.py --once`，日志见同目录 `autologin.log`。
+脚本将认证和联网检查绑定到选定的物理网卡，减少 TUN、VPN 等虚拟网卡的影响。指定网卡时请填接口名称，找不到时不会改用同类的其他网卡。
 
-### Linux / 树莓派使用
+Windows 用户可在“环境变量”中添加当前用户的变量，注销并重新登录后生效。
 
-```bash
-sudo bash install.sh      # 安装并启用 systemd 服务 bjtu-autologin（开机自启）
-sudo bash uninstall.sh    # 停止并移除服务
-sudo python3 autologin_v4.py --once   # 单次调试
+Linux 用户执行 `sudo systemctl edit bjtu-autologin`。例如，服务器只使用 `eth0` 认证，在编辑区写入
+
+```ini
+[Service]
+Environment=BJTU_MODE=wired
+Environment=BJTU_WIRED_IFACE=eth0
 ```
 
-`install.sh` 仅检查 Python 3.7+ 与系统网络工具（`wpa_cli/iwgetid/rfkill/ip/dhcpcd`），写入/保留 `credentials.json`，确保 `/etc/wpa_supplicant/wpa_supplicant.conf` 含 `web.wlan.bjtu` 且 `country=CN`，`rfkill unblock wifi`，生成 `bjtu-autologin.service`。
+保存后执行 `sudo systemctl restart bjtu-autologin`。以上选项只控制脚本，不改变系统自身的联网策略。
 
-### 环境变量（可选）
+## 6.更新日志
 
-| 变量 | 说明 |
-|---|---|
-| `BJTU_USER_ACCOUNT` / `BJTU_USER_PASSWORD` | 覆盖 `credentials.json` 的凭据 |
-| `BJTU_SSID` | 目标无线 SSID，默认 `web.wlan.bjtu` |
-| `BJTU_WLAN_IFACE` | Linux 指定无线网卡（默认自动找 `wlan*`） |
-| `BJTU_LOG` / `BJTU_LOCK` | 调试用日志/锁文件路径覆盖 |
-
-> 之前装过 V2/V3 的用户请先卸载旧的自启项（旧启动快捷方式、旧计划任务/`bjtu-autologin.service`）再安装 V4，避免两个实例同时运行。
-
+- V4.1　有线和无线分别认证，增加外网检查、网卡选择及有线恢复后的自动切换，修复连接其他 WiFi 时反复尝试连接校园网的问题。
+- V4　合并 Windows 和 Linux 版本，使用 Python 标准库，支持有线和无线网络。
+- V3　增加 Linux 和树莓派无线认证，支持 systemd 开机自启。
+- V2　增加 Windows 无线认证，支持后台运行。
+- V1　通过判断登录页和注销页实现有线网自动登录。
