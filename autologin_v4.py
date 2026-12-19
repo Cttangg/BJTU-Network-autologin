@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""BJTU campus network auto-login V4.2 (Windows / Linux, Python 3.7+, stdlib only).
+"""BJTU campus network auto-login V4.3 (Windows / Linux, Python 3.7+, stdlib only).
 
 Network policy:
   1. Prefer a wired connection to the BJTU campus "web" network when a physical
@@ -35,6 +35,13 @@ import sys
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+# -I excludes the script directory. Load only the installed sibling modules.
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bjtu_config import Store, VERSION
+from bjtu_runtime import Reporter
+
 IS_WINDOWS = os.name == 'nt'
 windows_native = None
 if IS_WINDOWS:
@@ -47,12 +54,12 @@ if IS_WINDOWS:
 else:
     import fcntl
 
-CREDENTIALS_FILE = Path(__file__).with_name('credentials.json')
+STORE = Store()
 PORTALS = ('10.10.42.3', '10.10.43.3')
 CAMPUS_DNS = ('202.112.144.246', '202.112.144.236')
 PORTAL_MARKERS = ('Dr.COM', 'drcom', 'login.bjtu.edu.cn', 'eportal')
 TARGET_SSID = os.environ.get('BJTU_SSID', 'web.wlan.bjtu')
-LOG = Path(os.environ.get('BJTU_LOG', str(Path(__file__).with_name('autologin.log'))))
+LOG = Path(os.environ.get('BJTU_LOG', str(STORE.log)))
 LOCK_PATH = os.environ.get('BJTU_LOCK', '/run/bjtu-autologin.lock')
 WLAN_IFACE_ENV = os.environ.get('BJTU_WLAN_IFACE', '').strip()
 WIRED_IFACE_ENV = os.environ.get('BJTU_WIRED_IFACE', '').strip()
@@ -87,26 +94,31 @@ MAX_BODY = 65536
 _LOCK_HANDLE = None
 
 
-def load_credentials():
-    account = os.environ.get('BJTU_USER_ACCOUNT', '')
-    password = os.environ.get('BJTU_USER_PASSWORD', '')
-    if not account or not password:
-        try:
-            data = json.loads(CREDENTIALS_FILE.read_text(encoding='utf-8'))
-            account = account or str(data.get('user_account', ''))
-            password = password or str(data.get('user_password', ''))
-        except (OSError, ValueError):
-            pass
-    return account, password
+USER_ACCOUNT = USER_PASSWORD = ''
+OPTIONS = {}
 
 
-USER_ACCOUNT, USER_PASSWORD = load_credentials()
+def apply_settings(values):
+    global TARGET_SSID, WLAN_IFACE_ENV, WIRED_IFACE_ENV, PROBE_INTERVAL
+    TARGET_SSID = values['ssid']
+    WLAN_IFACE_ENV = values['wlan_iface']
+    WIRED_IFACE_ENV = values['wired_iface']
+    PROBE_INTERVAL = values['probe_interval']
+    OPTIONS.update(values)
+
+
+def flag(name, default=False):
+    value = os.getenv('BJTU_' + name.upper())
+    if value is not None:
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return OPTIONS.get(name, default)
 
 
 def log(message):
     # Keep each event on one line, including on non-UTF8 consoles and in journald.
     message = ' '.join(mask_text(message).split())[:512]
     try:
+        LOG.parent.mkdir(mode=0o700, exist_ok=True)
         if LOG.exists() and LOG.stat().st_size > 1024 * 1024:
             LOG.replace(LOG.with_name(LOG.name + '.old'))
         with LOG.open('a', encoding='utf-8', errors='replace') as stream:
@@ -432,7 +444,7 @@ def accepted(result):
 
 def clear_wireless_conflict(path, portal):
     """Only clear the current user's verified WLAN session on explicit opt-in."""
-    if (os.getenv('BJTU_ALLOW_LOGOUT') != '1' or path['kind'] != 'wireless'
+    if (not flag('allow_logout') or path['kind'] != 'wireless'
             or portal not in PORTALS or not USER_ACCOUNT or not path.get('ip')):
         return False
     host = 'login.bjtu.edu.cn'
@@ -480,7 +492,7 @@ def login_wireless(path, context):
         try:
             response = http_request('GET', api, path=path, headers=headers, timeout=6)
             result = parse_result(response)
-            if (os.getenv('BJTU_ALLOW_LOGOUT') == '1' and context['ip'] == path['ip']
+            if (flag('allow_logout') and context['ip'] == path['ip']
                     and 'IP conflict' in str(result.get('msg', ''))):
                 if not clear_wireless_conflict(path, portal):
                     raise AuthRejected('IP conflict')
@@ -574,9 +586,9 @@ def suspended_seconds():
 
 class AutoLogin:
     def __init__(self):
-        self.mode = os.getenv('BJTU_MODE', 'auto').strip().lower()
-        self.auto_wifi = os.getenv('BJTU_AUTO_CONNECT_WIFI', '1').strip().lower() in ('1', 'true', 'yes', 'on')
-        self.prefer_wired = os.getenv('BJTU_PREFER_WIRED', '1') == '1'
+        self.mode = os.getenv('BJTU_MODE', OPTIONS.get('mode', 'auto')).strip().lower()
+        self.auto_wifi = flag('auto_connect_wifi', True)
+        self.prefer_wired = flag('prefer_wired', True)
         self.wifi_request = None
         self.managed_wifi = None
         self.return_key = None
@@ -601,6 +613,7 @@ class AutoLogin:
         self.failures = {}
         self.wired_retry = {}
         self.auth_pause = 0
+        self.auth_error = None
         self.rejections = {}
         self.pending = {}
         self.unknown = {}
@@ -1092,7 +1105,7 @@ class AutoLogin:
             self.dhcp_wait = 0.0
         if ssid is None or (not connect and ssid != TARGET_SSID):
             return None
-        if ssid and ssid != TARGET_SSID and os.getenv('BJTU_FORCE_WIFI') != '1':
+        if ssid and ssid != TARGET_SSID and not flag('force_wifi'):
             self.set_state('保留当前无线网络')
             return None
         if ssid != TARGET_SSID:
@@ -1263,6 +1276,7 @@ class AutoLogin:
                 login_wireless(path, context)
         except (AuthRejected, ssl.SSLCertVerificationError) as exc:
             category = rejection_type(str(exc)) if isinstance(exc, AuthRejected) else 'tls'
+            self.auth_error = category
             if category == 'credentials':
                 self.auth_pause = float('inf')
                 log('账号或密码错误，更新凭据后重启')
@@ -1274,6 +1288,7 @@ class AutoLogin:
                 self.failed_probe(path)
             return State.REJECTED
         self.wired_cache.pop(key, None)
+        self.auth_error = None
         self.pending[key] = time.monotonic()
         self.next_probe = self.pending[key] + VERIFY_DELAYS[0]
         log('认证已受理，等待网关放行 ' + path['iface'])
@@ -1291,11 +1306,34 @@ class AutoLogin:
             self.heartbeat[key] = now
         self.next_probe = time.monotonic() + PROBE_INTERVAL
 
-    def run(self):
+    def refresh(self, store):
+        global USER_ACCOUNT, USER_PASSWORD
+        values = store.settings(effective=True)
+        credentials = store.load_credentials(effective=True)
+        if credentials != (USER_ACCOUNT, USER_PASSWORD):
+            USER_ACCOUNT, USER_PASSWORD = credentials
+            self.auth_pause = 0
+            self.auth_error = None
+            self.next_login.clear()
+            self.rejections.clear()
+        apply_settings(values)
+        self.mode = values['mode']
+        self.auto_wifi = values['auto_connect_wifi']
+        self.prefer_wired = values['prefer_wired']
+        self.adapters_cache = (0.0, None)
+        self.wired_cache.clear()
+        self.dns_cache.clear()
+        self.current_key = self.preferred = None
+        self.next_probe = 0
+
+    def run(self, store=None):
         if not singleton():
             log('统一认证脚本已有实例，本次退出')
             return 2
-        if not USER_ACCOUNT or not USER_PASSWORD:
+        reporter = Reporter(store) if store else None
+        if reporter:
+            reporter.publish('starting')
+        if not reporter and (not USER_ACCOUNT or not USER_PASSWORD):
             log('未配置账号密码：请设置环境变量 BJTU_USER_ACCOUNT/BJTU_USER_PASSWORD 或创建 credentials.json')
             return 2
         once = '--once' in sys.argv
@@ -1303,16 +1341,38 @@ class AutoLogin:
             log('BJTU_MODE 无效，暂停认证；请设置 auto、wired 或 wireless 后重启')
             if once:
                 return 2
-        log('BJTU 自动登录 V4.2 启动 PID=%s os=%s mode=%s auto_wifi=%s' %
-            (os.getpid(), 'windows' if IS_WINDOWS else 'linux', self.mode,
-             self.auto_wifi and self.mode in ('auto', 'wireless')))
+        log('BJTU 自动登录 V%s 启动 PID=%s os=%s' %
+            (VERSION, os.getpid(), 'windows' if IS_WINDOWS else 'linux'))
+        revision = None
         starting = not once
         while True:
             try:
+                if reporter:
+                    try:
+                        current_revision = tuple(p.stat().st_mtime_ns if p.exists() else None
+                                                 for p in (store.config, store.credentials))
+                        if revision != current_revision:
+                            self.refresh(store)
+                            reporter.data['mode'] = self.mode
+                            revision = current_revision
+                            log('已加载配置及凭据')
+                    except (ValueError, OSError, TypeError):
+                        reporter.publish('invalid_config', error='config_or_credentials')
+                        self.notice('config', '配置或凭据不可用，暂停认证，修正后自动恢复')
+                        if once:
+                            return 2
+                        time.sleep(CHECK_INTERVAL)
+                        continue
+                    if reporter.requested():
+                        self.next_probe = 0
+                        self.wired_cache.clear()
+                        self.dns_cache.clear()
                 self.check_resume(startup=starting)
                 starting = False
                 path = self.choose_path()
                 if not path:
+                    if reporter:
+                        reporter.publish('waiting' if reporter.data['state'] != 'waiting' else None)
                     self.current_key = None
                     if once:
                         return 3
@@ -1330,17 +1390,25 @@ class AutoLogin:
                         log('检测到无线网页认证网络 ip=' + path['ip'])
                 current = time.monotonic()
                 if current < self.next_probe:
+                    if reporter:
+                        reporter.publish()
                     if once:
                         return 3
                     time.sleep(CHECK_INTERVAL)
                     continue
                 status = self.probe_and_auth(path)
+                if reporter:
+                    error = self.auth_error if status in (State.REJECTED, State.COOLDOWN) else None
+                    reporter.publish(status.name.lower(), path, error, checked=True,
+                                     next_check=time.time()+max(0, self.next_probe-time.monotonic()))
                 if status != State.ONLINE:
                     self.heartbeat.pop(key, None)
                 if once:
                     return 0 if status == State.ONLINE else 4
                 time.sleep(CHECK_INTERVAL)
             except Exception as exc:
+                if reporter:
+                    reporter.publish('network_error', error='probe_failed')
                 self.notice('loop', '网络检测异常 %s，稍后重试' % type(exc).__name__)
                 self.dns_cache = {}
                 self.current_key = None
@@ -1350,7 +1418,7 @@ class AutoLogin:
 
 
 if __name__ == '__main__':
-    sys.exit(AutoLogin().run())
+    sys.exit(AutoLogin().run(STORE))
 
 
 

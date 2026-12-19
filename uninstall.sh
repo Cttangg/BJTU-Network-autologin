@@ -11,8 +11,14 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
+if [ -f "$SERVICE_FILE" ]; then
+    grep -Fq '/opt/bjtu-autologin/autologin_v4.py' "$SERVICE_FILE" || exit 1
+    systemctl disable --now "$SERVICE_NAME"
+fi
+if grep -qx '# BJTU campus manager' /usr/local/bin/bjtu 2>/dev/null; then
+    rm -f /usr/local/bin/bjtu
+fi
 rm -f "$SERVICE_FILE"
 systemctl daemon-reload
 
-echo "[OK] 已停止并移除服务 ${SERVICE_NAME}（保留 credentials.json 与 WiFi 配置）"
+echo "[OK] 已停止并移除服务 ${SERVICE_NAME}（保留 WiFi 配置）"

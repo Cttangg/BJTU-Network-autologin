@@ -8,7 +8,6 @@ APP_DIR=/opt/bjtu-autologin
 SERVICE_NAME="bjtu-autologin"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 SCRIPT="${APP_DIR}/autologin_v4.py"
-CRED_FILE="${APP_DIR}/credentials.json"
 WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
 SSID="${BJTU_SSID:-web.wlan.bjtu}"
 
@@ -22,8 +21,16 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-if [ ! -f "$SOURCE_DIR/autologin_v4.py" ] || [ ! -f "$SOURCE_DIR/bjtu-intermediate.pem" ]; then
-    echo "[X] 缺少 V4 主程序或中间证书"
+runtime=(autologin_v4.py bjtu_config.py bjtu_runtime.py bjtu.py bjtu_tui.py bjtu_terminal.py bjtu-intermediate.pem uninstall.sh)
+for file in "${runtime[@]}"; do
+    if [[ ! -f "$SOURCE_DIR/$file" ]]; then
+        echo "[X] 缺少 $file"
+        exit 1
+    fi
+done
+CLI=/usr/local/bin/bjtu
+if [[ -L "$CLI" ]] || { [[ -e "$CLI" ]] && ! grep -qx '# BJTU campus manager' "$CLI"; }; then
+    echo "[X] $CLI 已被其他程序占用" >&2
     exit 1
 fi
 
@@ -105,43 +112,25 @@ umask 077
 # Never run a root service directly from a writable checkout.
 install -d -o root -g root -m 700 "$APP_DIR"
 if [ "$SOURCE_DIR" != "$APP_DIR" ]; then
-    install -o root -g root -m 600 "$SOURCE_DIR/autologin_v4.py" "$SCRIPT"
-    install -o root -g root -m 600 "$SOURCE_DIR/bjtu-intermediate.pem" "$APP_DIR/"
-    if [ ! -f "$CRED_FILE" ] && [ -f "$SOURCE_DIR/credentials.json" ] && [ ! -L "$SOURCE_DIR/credentials.json" ]; then
-        install -o root -g root -m 600 "$SOURCE_DIR/credentials.json" "$CRED_FILE"
-    fi
+    for file in "${runtime[@]}"; do
+        install -o root -g root -m 600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
+    done
 fi
-# 1. 凭据
-if [ ! -f "$CRED_FILE" ]; then
-    ACCOUNT="${BJTU_USER_ACCOUNT:-}"
-    PASSWORD="${BJTU_USER_PASSWORD:-}"
-    if [ -z "$ACCOUNT" ] || [ -z "$PASSWORD" ]; then
-        read -r -p "请输入学号/工号: " ACCOUNT
-        read -r -s -p "请输入密码: " PASSWORD
-        echo
-    fi
-    if [ -z "$ACCOUNT" ] || [ -z "$PASSWORD" ]; then
-        echo "[X] 账号或密码为空，已退出"
-        exit 1
-    fi
-    ACCOUNT="$ACCOUNT" PASSWORD="$PASSWORD" "$PYTHON_BIN" - "$CRED_FILE" <<'PY'
-import json
-import os
-import sys
-
-with open(sys.argv[1], 'w', encoding='utf-8') as output:
-    json.dump({'user_account': os.environ['ACCOUNT'],
-               'user_password': os.environ['PASSWORD']}, output,
-              ensure_ascii=False, indent=2)
-    output.write('\n')
-PY
-    echo "[OK] 凭据已保存到 ${CRED_FILE} (chmod 600)"
-else
-    echo "[OK] 检测到已有 credentials.json，保持不变"
+"$PYTHON_BIN" -I -B "$APP_DIR/bjtu.py" init
+unset BJTU_USER_ACCOUNT BJTU_USER_PASSWORD
+mkdir -p /usr/local/bin
+cat > "$CLI" <<'SCRIPT'
+#!/bin/sh
+# BJTU campus manager
+exec /usr/bin/python3 -I -B /opt/bjtu-autologin/bjtu.py "$@"
+SCRIPT
+chmod 755 "$CLI"
+SSID=$("$PYTHON_BIN" -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["ssid"])' "$APP_DIR/config.json")
+if [[ ! "$SSID" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
+    echo "[!] 自定义 SSID 请自行配置无线连接，保留现有网络"
+    configure_nm=0
+    configure_wpa=0
 fi
-
-chown root:root "$CRED_FILE"
-chmod 600 "$CRED_FILE"
 # 2. WiFi：保留用户已有配置，不在安装时切换网络。
 configure_nm_wifi() {
     local profiles uuid type existing
@@ -194,18 +183,17 @@ fi
 # 3. systemd 服务：开机自启 + 崩溃自动重启
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=BJTU campus network auto login (V4.2)
+Description=BJTU campus network auto login (V4.3)
 After=network.target
 Wants=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=${APP_DIR}
-ExecStart=${PYTHON_BIN} -I "${SCRIPT}"
+ExecStart=${PYTHON_BIN} -I -B "${SCRIPT}"
 UMask=0077
 Restart=always
 RestartSec=10
-Environment=BJTU_SSID=${SSID}
 
 [Install]
 WantedBy=multi-user.target
@@ -223,8 +211,8 @@ fi
 echo
 echo "[OK] 服务 ${SERVICE_NAME} 已启用并启动"
 echo "     脚本 : ${SCRIPT}"
-echo "     日志 : ${APP_DIR}/autologin.log"
-echo "     状态 : systemctl status ${SERVICE_NAME}"
-echo "     卸载 : sudo bash ${SOURCE_DIR}/uninstall.sh"
+echo "     日志 : ${APP_DIR}/logs/autologin.log"
+echo "     管理 : sudo bjtu"
+echo "     卸载 : sudo bjtu uninstall"
 echo "     提示 : 有线可用时优先走有线；否则自动连接 ${SSID} 并认证"
 systemctl --no-pager --full status "$SERVICE_NAME" 2>/dev/null | head -15 || true

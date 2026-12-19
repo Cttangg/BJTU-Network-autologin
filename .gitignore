@@ -6,3 +6,10 @@ worker-console.log
 log/
 backup/
 credentials.json
+config.json
+status.json
+logs/
+.recheck
+.credentials.json.*
+.config.json.*
+.status.json.*
