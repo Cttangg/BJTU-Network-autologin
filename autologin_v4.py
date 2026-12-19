@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""BJTU campus network auto-login V4.1 (Windows / Linux, Python 3.7+, stdlib only).
+"""BJTU campus network auto-login V4.2-dev (Windows / Linux, Python 3.7+, stdlib only).
 
 Network policy:
   1. Prefer a wired connection to the BJTU campus "web" network when a physical
@@ -36,9 +36,14 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 IS_WINDOWS = os.name == 'nt'
+windows_native = None
 if IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
+    try:
+        import bjtu_windows as windows_native
+    except (ImportError, OSError, AttributeError):
+        pass  # Older standalone copies and systems without IP Helper use the CLI.
 else:
     import fcntl
 
@@ -552,6 +557,7 @@ class AutoLogin:
         self.current_key = None
         self.last_state = None
         self.adapters_cache = (0.0, None)
+        self.native_wifi_retry = 0.0
         self.wired_cache = {}
         self.failures = {}
         self.wired_retry = {}
@@ -571,9 +577,24 @@ class AutoLogin:
 
     def windows_adapters(self):
         now = time.monotonic()
-        timestamp, adapters = self.adapters_cache
-        if adapters is not None and now - timestamp < 15:
+        expires, adapters = self.adapters_cache
+        if adapters is not None and now < expires:
             return adapters
+        if windows_native is not None:
+            try:
+                adapters = windows_native.adapters()
+            except (OSError, ValueError, AttributeError):
+                pass
+            else:
+                # Share one snapshot within a pass, refresh before the next 5 s poll.
+                self.adapters_cache = (now + 1, adapters)
+                return adapters
+        adapters = self.powershell_adapters()
+        self.adapters_cache = (time.monotonic() + 15, adapters)
+        return adapters
+
+    @staticmethod
+    def powershell_adapters():
         command = (
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
             "$ips=Get-NetIPAddress -AddressFamily IPv4;"
@@ -605,7 +626,6 @@ class AutoLogin:
                 })
         except ValueError:
             parsed_adapters = []
-        self.adapters_cache = (now, parsed_adapters)
         return parsed_adapters
 
     @staticmethod
@@ -746,6 +766,11 @@ class AutoLogin:
 
     def current_ssid(self, iface):
         if IS_WINDOWS:
+            if windows_native is not None and time.monotonic() >= self.native_wifi_retry:
+                try:
+                    return windows_native.current_ssid(iface)
+                except (OSError, ValueError, AttributeError):
+                    self.native_wifi_retry = time.monotonic() + 30
             out = run_command(['netsh', 'wlan', 'show', 'interfaces'], timeout=8)
             blocks = re.split(r'\r?\n\s*\r?\n', out)
             block = next((b for b in blocks if re.search(
@@ -1181,7 +1206,7 @@ class AutoLogin:
             log('BJTU_MODE 无效，暂停认证；请设置 auto、wired 或 wireless 后重启')
             if once:
                 return 2
-        log('BJTU 自动登录 V4.1 启动 PID=%s user=%s os=%s mode=%s auto_wifi=%s' %
+        log('BJTU 自动登录 V4.2-dev 启动 PID=%s user=%s os=%s mode=%s auto_wifi=%s' %
             (os.getpid(), user, 'windows' if IS_WINDOWS else 'linux', self.mode,
              self.auto_wifi and self.mode in ('auto', 'wireless')))
         while True:

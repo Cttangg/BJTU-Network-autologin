@@ -11,7 +11,7 @@ class NetworkTests(unittest.TestCase):
         env = patch.dict(m.os.environ, BJTU_MODE='auto', BJTU_AUTO_CONNECT_WIFI='1', BJTU_FORCE_WIFI='0', BJTU_PREFER_WIRED='1')
         env.start()
         self.addCleanup(env.stop)
-        mocks = patch.multiple(m, WIRED_IFACE_ENV='', WLAN_IFACE_ENV='', log=Mock(), resolve_host=Mock(return_value='192.0.2.1'),
+        mocks = patch.multiple(m, windows_native=None, WIRED_IFACE_ENV='', WLAN_IFACE_ENV='', log=Mock(), resolve_host=Mock(return_value='192.0.2.1'),
                                http_request=Mock(), USER_ACCOUNT='test', USER_PASSWORD='test')
         mocks.start()
         self.addCleanup(mocks.stop)

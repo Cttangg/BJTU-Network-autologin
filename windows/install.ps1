@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 $SourceDir = Split-Path -Parent $PSScriptRoot
+$RuntimeFiles = @('autologin_v4.py', 'bjtu_windows.py', 'bjtu-intermediate.pem')
 $AppDir = Join-Path $env:LOCALAPPDATA 'BJTU-Autologin'
 $Script = Join-Path $AppDir 'autologin_v4.py'
 $CredFile = Join-Path $AppDir 'credentials.json'
@@ -12,7 +13,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Write-Host '[X] 请以管理员身份运行 install.bat'
     exit 1
 }
-foreach ($leaf in 'autologin_v4.py', 'bjtu-intermediate.pem') {
+foreach ($leaf in $RuntimeFiles) {
     $source = Join-Path $SourceDir $leaf
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         Write-Host "[X] 找不到 $source"
@@ -98,12 +99,12 @@ function Protect-BjtuPath([string]$Location) {
     Set-Acl -LiteralPath $Location -AclObject $acl
 }
 Protect-BjtuPath $AppDir
-foreach ($leaf in 'autologin_v4.py','bjtu-intermediate.pem','credentials.json','autologin.log','autologin.log.old') {
+foreach ($leaf in ($RuntimeFiles + @('credentials.json','autologin.log','autologin.log.old'))) {
     $dest = Join-Path $AppDir $leaf
     if (Test-Path -LiteralPath $dest) { Protect-BjtuPath $dest }
 }
 if ($SourceDir -ne $AppDir) {
-    foreach ($leaf in 'autologin_v4.py','bjtu-intermediate.pem') {
+    foreach ($leaf in $RuntimeFiles) {
         Copy-Item -LiteralPath (Join-Path $SourceDir $leaf) -Destination $AppDir -Force
     }
     $previous = Join-Path $SourceDir 'credentials.json'
