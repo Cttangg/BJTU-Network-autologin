@@ -3,13 +3,20 @@
 # 用法: sudo bash install.sh
 set -euo pipefail
 
-APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR=/opt/bjtu-autologin
+umask 077
 SERVICE_NAME="bjtu-autologin"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 SCRIPT="${APP_DIR}/autologin_v4.py"
 CRED_FILE="${APP_DIR}/credentials.json"
 WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
 SSID="${BJTU_SSID:-web.wlan.bjtu}"
+
+if [[ ! "$SSID" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
+    echo "[X] 无效的 SSID"
+    exit 1
+fi
 
 has_cmd() {
     command -v "$1" >/dev/null 2>&1 || [ -x "/sbin/$1" ] || [ -x "/usr/sbin/$1" ]
@@ -20,11 +27,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-if [ ! -f "$SCRIPT" ]; then
-    echo "[X] 找不到 ${SCRIPT}"
+if [ ! -f "$SOURCE_DIR/autologin_v4.py" ] || [ ! -f "$SOURCE_DIR/bjtu-intermediate.pem" ]; then
+    echo "[X] 缺少 V4 主程序或中间证书"
     exit 1
 fi
 
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
 PYTHON_BIN="$(command -v python3 || true)"
 if [ -z "$PYTHON_BIN" ]; then
     echo "[X] 找不到 python3，请先安装 Python 3.7+（sudo apt-get install -y python3）"
@@ -54,6 +62,15 @@ if ! has_cmd dhcpcd && ! has_cmd nmcli; then
     echo "[!] 未检测到 dhcpcd 或 nmcli，无线获取地址可能失败"
 fi
 
+# Never run a root service directly from a writable checkout.
+install -d -o root -g root -m 700 "$APP_DIR"
+if [ "$SOURCE_DIR" != "$APP_DIR" ]; then
+    install -o root -g root -m 600 "$SOURCE_DIR/autologin_v4.py" "$SCRIPT"
+    install -o root -g root -m 600 "$SOURCE_DIR/bjtu-intermediate.pem" "$APP_DIR/"
+    if [ ! -f "$CRED_FILE" ] && [ -f "$SOURCE_DIR/credentials.json" ] && [ ! -L "$SOURCE_DIR/credentials.json" ]; then
+        install -o root -g root -m 600 "$SOURCE_DIR/credentials.json" "$CRED_FILE"
+    fi
+fi
 # 1. 凭据
 if [ ! -f "$CRED_FILE" ]; then
     ACCOUNT="${BJTU_USER_ACCOUNT:-}"
@@ -78,13 +95,15 @@ with open(sys.argv[1], 'w', encoding='utf-8') as output:
               ensure_ascii=False, indent=2)
     output.write('\n')
 PY
-    chmod 600 "$CRED_FILE"
     echo "[OK] 凭据已保存到 ${CRED_FILE} (chmod 600)"
 else
     echo "[OK] 检测到已有 credentials.json，保持不变"
 fi
 
+chown root:root "$CRED_FILE"
+chmod 600 "$CRED_FILE"
 # 2. WiFi：确保 web.wlan.bjtu 已配置，开机自动连接（有线存在时脚本会优先使用有线）
+if [ "${BJTU_KEEP_NETWORK:-0}" != 1 ] && compgen -G "/sys/class/net/*/wireless" >/dev/null && ! systemctl is-active --quiet NetworkManager; then
 if [ ! -f "$WPA_CONF" ]; then
     mkdir -p /etc/wpa_supplicant
     cat > "$WPA_CONF" <<EOF
@@ -114,29 +133,23 @@ else
 fi
 chmod 600 "$WPA_CONF"
 
-if [ -x /usr/sbin/rfkill ]; then
-    /usr/sbin/rfkill unblock wifi 2>/dev/null || true
-    echo "[OK] 已解除 WiFi rfkill 软锁"
-fi
-if systemctl list-unit-files 2>/dev/null | grep -q '^dhcpcd\.service'; then
-    systemctl enable dhcpcd >/dev/null 2>&1 || true
 fi
 
 # 3. systemd 服务：开机自启 + 崩溃自动重启
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=BJTU campus network auto login (V4, wired first / ${SSID})
+Description=BJTU campus network auto login (V4.1)
 After=network.target
 Wants=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=${APP_DIR}
-ExecStartPre=-/usr/sbin/rfkill unblock wifi
-ExecStart=${PYTHON_BIN} "${SCRIPT}"
+ExecStart=${PYTHON_BIN} -I "${SCRIPT}"
+UMask=0077
 Restart=always
 RestartSec=10
-Environment=PYTHONUNBUFFERED=1
+Environment=BJTU_SSID=${SSID}
 
 [Install]
 WantedBy=multi-user.target
@@ -152,6 +165,6 @@ echo "[OK] 服务 ${SERVICE_NAME} 已启用并启动"
 echo "     脚本 : ${SCRIPT}"
 echo "     日志 : ${APP_DIR}/autologin.log"
 echo "     状态 : systemctl status ${SERVICE_NAME}"
-echo "     卸载 : sudo bash ${APP_DIR}/uninstall.sh"
+echo "     卸载 : sudo bash ${SOURCE_DIR}/uninstall.sh"
 echo "     提示 : 有线可用时优先走有线；否则自动连接 ${SSID} 并认证"
 systemctl --no-pager --full status "$SERVICE_NAME" 2>/dev/null | head -15 || true

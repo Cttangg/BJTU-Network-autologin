@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""BJTU campus network auto-login V4 (Windows / Linux, Python 3.7+, stdlib only).
+"""BJTU campus network auto-login V4.1 (Windows / Linux, Python 3.7+, stdlib only).
 
 Network policy:
   1. Prefer a wired connection to the BJTU campus "web" network when a physical
@@ -8,11 +8,9 @@ Network policy:
   2. Otherwise make sure Wi-Fi SSID web.wlan.bjtu is connected (auto-connect
      when possible) and authenticate through the wireless eportal flow.
 
-Core authentication is shared by both platforms: resolve www.baidu.com through
-the campus DNS with a raw UDP query, probe the real page to detect a captive
-portal redirect, parse wlan_user_ip / wlan_user_mac / wlan_ac_ip from the
-redirect context and call the eportal login API (clearing an old session when
-the portal reports "IP conflict").
+Ethernet follows the original Dr.COM portal title and /drcom/login flow.
+Wi-Fi requires the matching IP/MAC/AC context for eportal authentication.
+Both transports bind to the selected adapter and verify external access.
 
 Installers: install.sh / uninstall.sh (Linux), install.bat / uninstall.bat
 (Windows).  Credentials come from credentials.json next to this script or the
@@ -21,6 +19,8 @@ BJTU_USER_ACCOUNT / BJTU_USER_PASSWORD environment variables.
 
 import ast
 import html
+from enum import Enum, auto
+from functools import lru_cache
 import http.client
 import json
 import os
@@ -49,7 +49,8 @@ PORTAL_MARKERS = ('Dr.COM', 'drcom', 'login.bjtu.edu.cn', 'eportal')
 TARGET_SSID = os.environ.get('BJTU_SSID', 'web.wlan.bjtu')
 LOG = Path(os.environ.get('BJTU_LOG', str(Path(__file__).with_name('autologin.log'))))
 LOCK_PATH = os.environ.get('BJTU_LOCK', '/run/bjtu-autologin.lock')
-WLAN_IFACE_ENV = os.environ.get('BJTU_WLAN_IFACE', '')
+WLAN_IFACE_ENV = os.environ.get('BJTU_WLAN_IFACE', '').strip()
+WIRED_IFACE_ENV = os.environ.get('BJTU_WIRED_IFACE', '').strip()
 LINUX_BIN_DIRS = ('/sbin', '/usr/sbin', '/usr/bin', '/bin', '/usr/local/sbin', '/usr/local/bin')
 
 CHECK_INTERVAL = 5
@@ -57,8 +58,21 @@ ERROR_INTERVAL = 15
 HEARTBEAT_INTERVAL = 1800
 PROBE_INTERVAL = 60
 PROBE_RETRY_INTERVAL = 30
-HIJACK_RETRY_INTERVAL = 5
-LOGIN_COOLDOWN = 60
+VERIFY_DELAYS = (5, 10, 20, 30)
+RETRY_DELAYS = (30, 60, 120, 300, 600)
+ACCOUNT_COOLDOWN = 1800
+
+
+class State(Enum):
+    ONLINE = auto()
+    PENDING = auto()
+    COOLDOWN = auto()
+    REJECTED = auto()
+    NETWORK_ERROR = auto()
+    UNKNOWN = auto()
+    CAPTIVE = auto()
+
+
 WIFI_CONNECT_COOLDOWN = 20
 HTTP_TIMEOUT = 8
 DNS_TIMEOUT = 3
@@ -93,11 +107,14 @@ def log(message):
         pass
 
 
-def run_command(args, timeout=8):
+def run_command(args, timeout=8, *, success_only=False):
     try:
-        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                              creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0)
     except (OSError, subprocess.TimeoutExpired):
         return ''
+    if success_only:
+        return proc.returncode == 0
     data = proc.stdout
     for encoding in ('utf-8', 'mbcs', 'gbk'):
         try:
@@ -154,6 +171,10 @@ def singleton():
     return True
 
 
+class AuthRejected(Exception):
+    pass
+
+
 class NetError(Exception):
     pass
 
@@ -161,17 +182,27 @@ class NetError(Exception):
 def apply_bind(sock, path):
     if not path:
         return
-    try:
-        if IS_WINDOWS:
-            ifindex = path.get('ifindex')
-            if ifindex:
-                sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack('!I', int(ifindex)))
-        elif os.geteuid() == 0:
-            iface = path.get('iface')
-            if iface and hasattr(socket, 'SO_BINDTODEVICE'):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode('utf-8') + b'\0')
-    except (OSError, AttributeError, ValueError):
-        pass
+    if IS_WINDOWS:
+        if not path.get('ifindex'):
+            raise OSError('missing interface index')
+        sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack('!I', int(path['ifindex'])))
+    elif os.geteuid() == 0:
+        if not path.get('iface') or not hasattr(socket, 'SO_BINDTODEVICE'):
+            raise OSError('interface binding unavailable')
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, path['iface'].encode() + b'\0')
+    elif not path.get('ip'):
+        raise OSError('missing source IP')
+    if path.get('ip'):
+        sock.bind((path['ip'], 0))
+
+
+@lru_cache(maxsize=1)
+def portal_tls():
+    ctx = ssl.create_default_context()
+    # The gateways omit the issuing intermediate. Require a trusted root.
+    ctx.verify_flags &= ~getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
+    ctx.load_verify_locations(cafile=str(Path(__file__).with_name('bjtu-intermediate.pem')))
+    return ctx
 
 
 class BoundHTTPConnection(http.client.HTTPConnection):
@@ -200,7 +231,7 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
                 sock.settimeout(self.timeout)
             apply_bind(sock, self.bind)
             sock.connect((self.host, self.port))
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            self.sock = self._context.wrap_socket(sock, server_hostname='login.bjtu.edu.cn' if self.host in PORTALS else self.host)
         except Exception:
             try:
                 sock.close()
@@ -243,7 +274,7 @@ def http_request(method, url, path=None, headers=None, timeout=HTTP_TIMEOUT, max
     try:
         if scheme == 'https':
             conn = BoundHTTPSConnection(host, port, timeout=timeout,
-                                        context=ssl._create_unverified_context())
+                                        context=portal_tls())
         else:
             conn = BoundHTTPConnection(host, port, timeout=timeout)
         conn.bind = path
@@ -255,6 +286,8 @@ def http_request(method, url, path=None, headers=None, timeout=HTTP_TIMEOUT, max
         response = conn.getresponse()
         data = response.read(max_body)
         return Response(response.status, response.headers, data)
+    except ssl.SSLCertVerificationError:
+        raise
     except NetError:
         raise
     except Exception as exc:
@@ -315,16 +348,16 @@ def resolve_host(hostname, path=None):
 
 def parse_result(response):
     if response.status_code != 200:
-        return {'result': 0, 'msg': 'HTTP ' + str(response.status_code)}
+        raise AuthRejected('HTTP ' + str(response.status_code))
     match = re.search(r'\((\{.*\})\)', response.text, re.S)
     text = match.group(1) if match else response.text
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except ValueError:
         value = ast.literal_eval(text)
-        if not isinstance(value, dict):
-            raise ValueError('Invalid portal response')
-        return value
+    if not isinstance(value, dict) or 'result' not in value:
+        raise AuthRejected('invalid portal response')
+    return value
 
 
 def mask_text(text):
@@ -349,6 +382,8 @@ def captive_context(response, own_ip):
     text = response.text
     candidates = [response.headers.get('Location', '')]
     candidates.extend(re.findall(r"""(?:location\.href\s*=\s*|href\s*=\s*)["']([^"']+)""", text, re.I))
+    if text.strip().startswith(('http://', 'https://')) and not re.search(r'\s', text.strip()):
+        candidates.append(text.strip())
     captive = False
     for candidate in candidates:
         if not candidate:
@@ -356,23 +391,45 @@ def captive_context(response, own_ip):
         parsed = urlsplit(html.unescape(candidate))
         if parsed.hostname not in ('login.bjtu.edu.cn',) + PORTALS:
             continue
-        captive = True
         query = parse_qs(parsed.query)
+        if parsed.hostname in PORTALS and not (
+                parsed.path.endswith('/a79.htm') or 'userip' in query or 'wlanuserip' in query):
+            continue
+        captive = True
         ip = query.get('userip', query.get('wlanuserip', ['']))[0]
         ac = query.get('nas-ip', query.get('wlanacip', ['']))[0]
         mac = query.get('usermac', [''])[0].replace('-', '').replace(':', '')
+        if ip and ip != own_ip:
+            raise NetError('portal IP does not match selected interface')
         if ip == own_ip and ac and re.fullmatch(r'[0-9a-fA-F]{12}', mac):
             try:
                 socket.inet_aton(ac)
             except OSError:
                 continue
             return {'captive': True, 'context': {'ip': ip, 'ac': ac, 'mac': mac, 'query': parsed.query}}
-    if 'login.bjtu.edu.cn' in text or 'Authentication is required' in text:
-        captive = True
     return {'captive': captive, 'context': None}
 
 
-def login_context(path, context):
+def rejection_type(message):
+    # BJTU WLAN: result=0, ret_code=1. Do not classify by ret_code alone.
+    text = re.sub(r'\s+', ' ', message.strip()).rstrip('!！。.')
+    if re.fullmatch(r'(?:账号|帐号|用户名)或密码错误(?:[，,]请检查)?|密码错误|'
+                    r'bad password|invalid credentials|incorrect password', text, re.I):
+        return 'credentials'
+    if re.search(r'欠费|已冻结|已锁定|已停用|达到.{0,6}上限|设备数超限', text):
+        return 'account'
+    return 'temporary'
+
+
+def accepted(result):
+    if result.get('result') in (1, '1', 'ok'):
+        return True
+    raise AuthRejected(str(result.get('msg', '')))
+
+
+def login_wireless(path, context):
+    if path['kind'] != 'wireless' or not context or context['ip'] != path['ip']:
+        raise ValueError('Missing matching WLAN context')
     params = {'callback': 'jsonpReturn', 'login_method': 1,
               'user_account': USER_ACCOUNT, 'user_password': USER_PASSWORD,
               'wlan_user_ip': context['ip'], 'wlan_user_ipv6': '',
@@ -386,54 +443,59 @@ def login_context(path, context):
         try:
             response = http_request('GET', api, path=path, headers=headers, timeout=6)
             result = parse_result(response)
-            if 'IP conflict' in str(result.get('msg', '')):
+            if (os.getenv('BJTU_ALLOW_LOGOUT') == '1' and context['ip'] == path['ip']
+                    and 'IP conflict' in str(result.get('msg', ''))):
                 try:
                     cleared = http_request('GET', 'https://' + portal + '/drcom/logout?callback=jsonpReturn',
                                            path=path, headers={'Host': 'login.bjtu.edu.cn'}, timeout=5)
                     cleanup = parse_result(cleared)
                     log('无线认证 IP 冲突，清理当前 IP 旧会话 result=%s' % cleanup.get('result'))
+                except ssl.SSLCertVerificationError:
+                    raise
                 except Exception:
                     log('无线认证 IP 冲突，清理旧会话失败')
                 time.sleep(3)
                 response = http_request('GET', api, path=path, headers=headers, timeout=6)
                 result = parse_result(response)
             log_result('WLAN上下文', path, result, context)
-            return result.get('result') in (1, '1', 'ok')
+            return accepted(result)
+        except (AuthRejected, ssl.SSLCertVerificationError):
+            raise
         except NetError as exc:
             log('认证接口连接异常: %s' % exc)
-        except Exception:
-            log('认证响应解析失败')
-    return False
+        except (ValueError, SyntaxError) as exc:
+            raise AuthRejected('invalid portal response') from exc
+    raise AuthRejected('portal unavailable')
 
 
-def login_generic(path):
-    params = {'callback': 'jsonpReturn', 'user_account': USER_ACCOUNT, 'user_password': USER_PASSWORD}
-    query = urlencode(params)
-    endpoints = [(portal, 802, 'login.bjtu.edu.cn') for portal in PORTALS]
-    endpoints.append(('login.bjtu.edu.cn', 802, None))
-    for host, port, host_header in endpoints:
-        headers = {'Host': host_header} if host_header else None
-        api = 'https://%s:%d/eportal/portal/login?%s' % (host, port, query)
-        try:
-            response = http_request('GET', api, path=path, headers=headers, timeout=6)
-            result = parse_result(response)
-            log_result('通用', path, result)
-            if result.get('result') in (1, '1', 'ok'):
-                return True
-        except NetError as exc:
-            log('认证接口连接异常: %s' % exc)
-        except Exception:
-            log('认证响应解析失败')
-    return False
+def login_wired(path, portal):
+    if path['kind'] != 'wired' or portal not in PORTALS:
+        raise ValueError('Invalid wired gateway')
+    stamp = str(int(time.time() * 1000))
+    params = {'callback': 'dr' + stamp, 'DDDDD': USER_ACCOUNT, 'upass': USER_PASSWORD,
+              '0MKKey': '123456', 'R1': '0', 'R3': '0', 'R6': '0', 'para': '00',
+              'v6ip': '', '_': stamp}
+    # Keep the original Dr.COM form, but never send passwords over cleartext HTTP.
+    url = 'https://' + portal + '/drcom/login?' + urlencode(params)
+    try:
+        response = http_request('GET', url, path=path, timeout=6)
+        result = parse_result(response)
+    except (NetError, SyntaxError, ValueError) as exc:
+        raise AuthRejected('Dr.COM response unavailable') from exc
+    accepted(result)
+
+
+def linux_addresses(iface):
+    ip_bin = find_exe('ip', LINUX_BIN_DIRS)
+    if not ip_bin:
+        return []
+    out = run_command([ip_bin, '-4', '-o', 'addr', 'show', 'dev', iface], timeout=4)
+    return [addr for addr in re.findall(r'\binet (\d+\.\d+\.\d+\.\d+)/', out)
+            if valid_ipv4(addr)]
 
 
 def linux_iface_ipv4(iface):
-    ip_bin = find_exe('ip', LINUX_BIN_DIRS)
-    if not ip_bin:
-        return ''
-    out = run_command([ip_bin, '-4', '-o', 'addr', 'show', 'dev', iface], timeout=4)
-    match = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/', out)
-    return match.group(1) if match else ''
+    return next(iter(linux_addresses(iface)), '')
 
 
 def linux_route_dev(target):
@@ -456,6 +518,10 @@ def source_ip_for_path(path):
         apply_bind(sock, path)
         sock.connect((PORTALS[0], 80))
         address = sock.getsockname()[0]
+        # During DHCP Linux may choose an address from a different device
+        # even on a UDP socket using SO_BINDTODEVICE.
+        if not IS_WINDOWS and address not in linux_addresses(path['iface']):
+            return ''
         return address if valid_ipv4(address) else ''
     except OSError:
         return ''
@@ -463,17 +529,39 @@ def source_ip_for_path(path):
         sock.close()
 
 
+def path_key(path):
+    return (path['kind'], path['iface'], path['ip'])
+
+
 class AutoLogin:
     def __init__(self):
+        self.mode = os.getenv('BJTU_MODE', 'auto').strip().lower()
+        self.auto_wifi = os.getenv('BJTU_AUTO_CONNECT_WIFI', '1').strip().lower() in ('1', 'true', 'yes', 'on')
+        self.prefer_wired = os.getenv('BJTU_PREFER_WIRED', '1') == '1'
+        self.wifi_request = None
+        self.managed_wifi = None
+        self.return_key = None
+        self.return_check = 0.0
+        self.return_started = None
         self.next_login = {}
         self.next_probe = 0.0
         self.next_wifi_attempt = 0.0
+        self.dhcp_wait = 0.0
         self.heartbeat = {}
         self.dns_cache = {}
         self.current_key = None
         self.last_state = None
         self.adapters_cache = (0.0, None)
         self.wired_cache = {}
+        self.failures = {}
+        self.wired_retry = {}
+        self.auth_pause = 0
+        self.rejections = {}
+        self.pending = {}
+        self.unknown = {}
+        self.preferred = None
+        self.static_warnings = set()
+        self.has_other_gateway = False
         self.can_bind = IS_WINDOWS or os.geteuid() == 0
 
     def set_state(self, state):
@@ -488,8 +576,14 @@ class AutoLogin:
             return adapters
         command = (
             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "$ips=Get-NetIPAddress -AddressFamily IPv4;"
+            "$gw=@((Get-NetRoute -DestinationPrefix '0.0.0.0/0').InterfaceIndex);"
             "Get-NetAdapter -Physical | ForEach-Object {"
+            "$idx=$_.ifIndex;"
             "[pscustomobject]@{ifIndex=$_.ifIndex;Name=$_.Name;"
+            "Gateway=($gw -contains $idx);"
+            "Manual=@($ips | Where-Object { $_.InterfaceIndex -eq $idx -and "
+            "$_.PrefixOrigin -eq 'Manual' } | ForEach-Object { $_.IPAddress });"
             "Description=$_.InterfaceDescription;Status=[string]$_.Status;"
             "MediaType=[string]$_.PhysicalMediaType}} | ConvertTo-Json -Compress"
         )
@@ -506,6 +600,8 @@ class AutoLogin:
                     'description': str(item.get('Description', '')),
                     'status': str(item.get('Status', '')),
                     'media': str(item.get('MediaType', '')),
+                    'gateway': bool(item.get('Gateway')),
+                    'manual': item.get('Manual') or [],
                 })
         except ValueError:
             parsed_adapters = []
@@ -518,11 +614,44 @@ class AutoLogin:
                          adapter.get('iface', ''))).lower()
         return any(key in text for key in ('802.11', 'wireless', 'wi-fi', 'wlan', '无线'))
 
+    def consider_wired(self, path, candidates, adapter=None):
+        # A local management address must not suppress Wi-Fi recovery.
+        # A non-campus default gateway, however, should be left alone.
+        address = path['ip']
+        if not address.startswith('172.'):
+            if adapter is not None:
+                gateway = adapter.get('gateway', False)
+            else:
+                ip = find_exe('ip', LINUX_BIN_DIRS)
+                gateway = ip and run_command(
+                    [ip, '-4', 'route', 'show', 'default', 'dev', path['iface']], timeout=4).strip()
+            if gateway:
+                self.has_other_gateway = True
+            return
+        key = path_key(path)
+        if key not in self.static_warnings:
+            if adapter is not None:
+                manual = address in adapter.get('manual', [])
+            else:
+                ip = find_exe('ip', LINUX_BIN_DIRS)
+                out = run_command([ip, '-4', '-o', 'addr', 'show', 'dev', path['iface']], timeout=4) if ip else ''
+                manual = any('inet ' + address + '/' in line and 'valid_lft forever' in line
+                             and ' dynamic ' not in line for line in out.splitlines())
+            if manual:
+                log('警告：%s 使用疑似静态 172 地址，仍须核验校园门户' % path['iface'])
+                self.static_warnings.add(key)
+        candidates.append(path)
+
     def wired_candidates(self):
+        self.has_other_gateway = False
         candidates = []
+        if self.mode not in ('auto', 'wired'):
+            return candidates
         if IS_WINDOWS:
             for adapter in self.windows_adapters():
                 if not adapter.get('iface') or adapter.get('status', '').lower() != 'up':
+                    continue
+                if WIRED_IFACE_ENV and adapter['iface'].casefold() != WIRED_IFACE_ENV.casefold():
                     continue
                 if self.is_wireless_adapter(adapter):
                     continue
@@ -536,7 +665,7 @@ class AutoLogin:
                 if not address:
                     continue
                 path['ip'] = address
-                candidates.append(path)
+                self.consider_wired(path, candidates, adapter)
             return candidates
         base = '/sys/class/net'
         try:
@@ -544,10 +673,16 @@ class AutoLogin:
         except OSError:
             return candidates
         for name in names:
+            if WIRED_IFACE_ENV and name != WIRED_IFACE_ENV:
+                continue
             if name.startswith(('lo', 'wlan', 'tailscale', 'tun', 'tap', 'docker', 'veth', 'br-', 'virbr',
                                 'wg', 'zt', 'mihomo', 'clash', 'meta')):
                 continue
             iface_dir = os.path.join(base, name)
+            if (name == WLAN_IFACE_ENV or name.startswith('wl') or
+                    os.path.isdir(os.path.join(iface_dir, 'wireless')) or
+                    os.path.exists(os.path.join(iface_dir, 'phy80211'))):
+                continue
             if not os.path.isdir(iface_dir):
                 continue
             if not (os.path.exists(os.path.join(iface_dir, 'device')) or name.startswith(('eth', 'en'))):
@@ -562,53 +697,66 @@ class AutoLogin:
             path = {'kind': 'wired', 'iface': name, 'ifindex': None, 'ip': ''}
             if self.can_bind:
                 path['ip'] = source_ip_for_path(path)
-                if not path['ip']:
-                    path['ip'] = linux_iface_ipv4(name)
             else:
                 path['ip'] = linux_iface_ipv4(name)
                 if path['ip'] and linux_route_dev(PORTALS[0]) != name:
                     continue
             if path['ip']:
-                candidates.append(path)
+                self.consider_wired(path, candidates)
         return candidates
 
-    def wired_is_campus(self, path):
-        key = (path['iface'], path['ip'])
+    def wired_portal(self, path, refresh=False):
+        key = path_key(path)
         now = time.monotonic()
         cached = self.wired_cache.get(key)
-        if cached and now - cached[1] < 60:
+        if not refresh and cached and now - cached[1] < 60:
             return cached[0]
-        ok = False
+        result = None
         for portal in PORTALS:
             try:
                 response = http_request('GET', 'http://' + portal + '/', path=path, timeout=4)
             except NetError:
                 continue
-            if response.status_code == 200 and any(marker in response.text for marker in PORTAL_MARKERS):
-                ok = True
+            if response.status_code != 200:
+                continue
+            title = re.search(r'<title\b[^>]*>\s*(注销页|上网登录页)\s*</title>', response.text, re.I)
+            if title and any(marker in response.text for marker in PORTAL_MARKERS + ('DDDDD',)):
+                result = (portal, title.group(1) == '注销页')
                 break
-        self.wired_cache[key] = (ok, now)
-        return ok
+        self.wired_cache[key] = (result, now)
+        return result
 
     def wireless_iface(self):
         if IS_WINDOWS:
             for adapter in self.windows_adapters():
+                if WLAN_IFACE_ENV and adapter.get('iface', '').casefold() != WLAN_IFACE_ENV.casefold():
+                    continue
                 if adapter.get('iface') and self.is_wireless_adapter(adapter):
                     return {'iface': adapter['iface'], 'ifindex': adapter.get('ifindex')}
             return None
-        if WLAN_IFACE_ENV:
-            return {'iface': WLAN_IFACE_ENV, 'ifindex': None}
         try:
-            names = sorted(name for name in os.listdir('/sys/class/net') if name.startswith('wlan'))
+            names = sorted(name for name in os.listdir('/sys/class/net') if name.startswith('wl') or
+                           os.path.isdir('/sys/class/net/' + name + '/wireless') or
+                           os.path.exists('/sys/class/net/' + name + '/phy80211'))
         except OSError:
             names = []
+        if WLAN_IFACE_ENV:
+            names = [name for name in names if name == WLAN_IFACE_ENV]
         return {'iface': names[0], 'ifindex': None} if names else None
 
     def current_ssid(self, iface):
         if IS_WINDOWS:
             out = run_command(['netsh', 'wlan', 'show', 'interfaces'], timeout=8)
-            match = re.search(r'^\s*SSID\s*:\s*(.+?)\s*$', out, re.M)
-            return match.group(1).strip() if match else ''
+            blocks = re.split(r'\r?\n\s*\r?\n', out)
+            block = next((b for b in blocks if re.search(
+                r'^[^:\n]+:\s*' + re.escape(iface) + r'\s*$', b, re.M)), '')
+            match = re.search(r'^\s*SSID\s*:\s*(.+?)\s*$', block, re.M)
+            if match:
+                return match.group(1).strip()
+            if (re.search(r'(?im)^\s*(?:State|状态)\s*[:：]\s*(?:disconnected|已断开连接|已断开)\s*$', block)
+                    and not re.search(r'(?i)(?:hardware|software)\s+off|(?:硬件|软件)\s*关(?:闭)?', block)):
+                return ''
+            return None
         for path in ('/sbin/iwgetid', '/usr/sbin/iwgetid', '/usr/bin/iwgetid'):
             if os.path.exists(path):
                 out = run_command([path, iface, '-r'], timeout=6).strip()
@@ -617,6 +765,8 @@ class AutoLogin:
         for path in ('/sbin/iw', '/usr/sbin/iw', '/usr/bin/iw'):
             if os.path.exists(path):
                 out = run_command([path, 'dev', iface, 'link'], timeout=6)
+                if 'Not connected' in out:
+                    return ''
                 match = re.search(r'^\s*SSID:\s*(.+)$', out, re.M)
                 if match:
                     return match.group(1).strip()
@@ -626,31 +776,190 @@ class AutoLogin:
                 match = re.search(r'^ssid=(.*)$', out, re.M)
                 if match and match.group(1).strip():
                     return match.group(1).strip()
-        return ''
+                if 'wpa_state=DISCONNECTED' in out or 'wpa_state=INACTIVE' in out:
+                    return ''
+        nmcli = find_exe('nmcli', LINUX_BIN_DIRS)
+        if nmcli:
+            out = run_command([nmcli, '-t', '-f', 'ACTIVE,SSID', 'dev', 'wifi', 'list',
+                               'ifname', iface, '--rescan', 'no'])
+            for line in out.splitlines():
+                if line.startswith('yes:'):
+                    return line[4:] or None
+            state = run_command([nmcli, '-g', 'GENERAL.STATE', 'dev', 'show', iface])
+            if state.startswith('30 '):
+                return ''
+        return None
 
     def connect_wifi(self, iface):
-        if IS_WINDOWS:
-            run_command(['netsh', 'wlan', 'connect', 'name=' + TARGET_SSID], timeout=12)
+        if not self.auto_wifi or self.mode not in ('auto', 'wireless'):
             return
+        if IS_WINDOWS:
+            return run_command(['netsh', 'wlan', 'connect', 'name=' + TARGET_SSID,
+                                'interface=' + iface], timeout=12, success_only=True)
         if os.geteuid() != 0:
             return
-        ip_bin = find_exe('ip', LINUX_BIN_DIRS)
-        rfkill_bin = find_exe('rfkill', LINUX_BIN_DIRS)
-        if rfkill_bin:
-            run_command([rfkill_bin, 'unblock', 'wifi'], timeout=6)
-        if ip_bin:
-            run_command([ip_bin, 'link', 'set', iface, 'up'], timeout=6)
+        # IFF_UP is the administrative switch. A disconnected radio can still be UP.
+        try:
+            flags = (Path('/sys/class/net') / iface / 'flags').read_text()
+            if not int(flags.strip(), 0) & 1:
+                return
+        except (OSError, ValueError):
+            return
+        nmcli = find_exe('nmcli', LINUX_BIN_DIRS)
+        if nmcli and run_command([nmcli, '-t', '-f', 'RUNNING', 'general']).strip() == 'running':
+            return run_command([nmcli, '--wait', '8', 'device', 'wifi', 'connect', TARGET_SSID,
+                                'ifname', iface], timeout=10, success_only=True)
+        requested = False
         wpa_cli = find_exe('wpa_cli', LINUX_BIN_DIRS)
         if wpa_cli:
-            run_command([wpa_cli, '-i', iface, 'reconfigure'], timeout=8)
+            # reconfigure alone leaves wpa_supplicant in DISCONNECTED after
+            # a control-interface disconnect. Resume only with a saved profile.
+            base = [wpa_cli, '-i', iface]
+            profiles = run_command(base + ['list_networks'], timeout=6)
+            if not any(row.split('\t')[1:2] == [TARGET_SSID] for row in profiles.splitlines()):
+                run_command(base + ['reconfigure'], timeout=8)
+                profiles = run_command(base + ['list_networks'], timeout=6)
+            if any(row.split('\t')[1:2] == [TARGET_SSID] for row in profiles.splitlines()):
+                requested = 'OK' in run_command(base + ['reconnect'], timeout=6).splitlines()
         dhcpcd_bin = find_exe('dhcpcd', LINUX_BIN_DIRS)
         if dhcpcd_bin:
             run_command([dhcpcd_bin, iface], timeout=10)
+        return requested
+
+    def release_wifi(self, iface):
+        if IS_WINDOWS:
+            cmd = ['netsh', 'wlan', 'disconnect', 'interface=' + iface]
+        else:
+            nmcli = find_exe('nmcli', LINUX_BIN_DIRS)
+            if nmcli and run_command([nmcli, '-t', '-f', 'RUNNING', 'general']).strip() == 'running':
+                cmd = [nmcli, '--wait', '5', 'device', 'disconnect', iface]
+            else:
+                wpa = find_exe('wpa_cli', LINUX_BIN_DIRS)
+                if not wpa:
+                    return False
+                cmd = [wpa, '-i', iface, 'disconnect']
+        if self.current_ssid(iface) != TARGET_SSID:
+            return False
+        if not run_command(cmd, success_only=True):
+            return False
+        # The OS may acknowledge the request before reporting disassociation.
+        deadline = time.monotonic() + 3
+        for delay in (0, 0.25, 0.5, 1):
+            if delay:
+                if time.monotonic() + delay > deadline:
+                    break
+                time.sleep(delay)
+            ssid = self.current_ssid(iface)
+            if ssid == '':
+                return True
+            if ssid not in (None, TARGET_SSID):
+                break
+        return False
+
+    def verified_wired(self, path):
+        # Never authenticate or trust an HTTP redirect to decide whether to drop Wi-Fi.
+        status = self.wired_portal(path, refresh=True)
+        if not status or not status[1]:
+            return False
+        try:
+            page = http_request('GET', 'https://' + status[0] + '/', path=path, timeout=4)
+            return (page.status_code == 200 and
+                    bool(re.search(r'<title\b[^>]*>\s*注销页\s*</title>', page.text, re.I)) and
+                    any(marker in page.text for marker in PORTAL_MARKERS) and
+                    self.external_access(path)[0] == State.ONLINE)
+        except (NetError, ssl.SSLCertVerificationError):
+            return False
+
+    def wired_return(self, candidates):
+        if self.mode != 'auto' or not self.auto_wifi or not self.prefer_wired:
+            return None
+        if not (self.wifi_request or self.managed_wifi):
+            return None
+        now = time.monotonic()
+        if self.wifi_request:
+            iface, deadline = self.wifi_request
+            if now > deadline:
+                self.wifi_request = None
+            else:
+                ssid = self.current_ssid(iface)
+                if ssid == '':
+                    return None
+                self.wifi_request = None
+                if ssid == TARGET_SSID:
+                    self.managed_wifi = iface
+        iface = self.managed_wifi
+        if not iface:
+            return None
+        if self.current_ssid(iface) != TARGET_SSID:
+            self.managed_wifi = self.return_key = None
+            return None
+        if not candidates or any(now - t < VERIFY_DELAYS[-1] for t in self.pending.values()):
+            self.return_key = None
+            return None
+        path = candidates[0]
+        key = path_key(path)
+        if key != self.return_key:
+            self.return_key = key
+            self.return_check = 0
+            self.return_started = None
+        if now < self.return_check:
+            return None
+        if not path['ip'].startswith('172.') or not self.verified_wired(path):
+            self.return_started = None
+            self.return_check = time.monotonic() + PROBE_INTERVAL
+            return None
+        now = time.monotonic()
+        if self.return_started is None or now - self.return_started > 45:
+            self.return_started = now
+            self.return_check = now + 20
+            return None
+        self.managed_wifi = self.return_key = None
+        if self.release_wifi(iface):
+            log('校园有线两次验证通过，已断开自动连接的校园无线 ' + iface)
+        else:
+            log('校园有线已恢复，未确认无线断开，停止尝试')
+        self.wired_retry.pop(key, None)
+        self.preferred = None
+        self.next_probe = 0
+        return path
 
     def choose_path(self):
-        for candidate in self.wired_candidates():
-            if self.wired_is_campus(candidate):
+        candidates = self.wired_candidates()
+        restored = self.wired_return(candidates)
+        if restored:
+            return restored
+        # During the release window do not bring a second interface online.
+        for key, started in self.pending.items():
+            if time.monotonic() - started >= VERIFY_DELAYS[-1]:
+                continue
+            if key[0] == 'wireless':
+                existing = self.wifi_path(connect=False)
+                return existing if existing and path_key(existing) == key else None
+            return next((item for item in candidates if path_key(item) == key), None)
+        if self.preferred:
+            for active in candidates:
+                if path_key(active) == self.preferred:
+                    return active
+            # Keep an already-online fallback until it fails or disappears.
+            if self.preferred[0] == 'wireless':
+                existing = self.wifi_path(connect=False)
+                if existing and path_key(existing) == self.preferred:
+                    return existing
+            self.preferred = None
+        for candidate in candidates:
+            key = path_key(candidate)
+            if self.wired_retry.get(key, 0) > time.monotonic():
+                continue
+            if self.wired_portal(candidate):
                 return candidate
+        allow_wifi = not candidates or any(
+            self.wired_retry.get(path_key(c), 0) > time.monotonic() for c in candidates)
+        return self.wifi_path(connect=allow_wifi and not self.has_other_gateway)
+
+    def wifi_path(self, connect):
+        if self.mode not in ('auto', 'wireless'):
+            return None
+        connect = connect and self.auto_wifi
         wlan = self.wireless_iface()
         if not wlan:
             self.set_state('等待网络：未检测到有线校园网或无线网卡')
@@ -658,19 +967,25 @@ class AutoLogin:
         iface = wlan.get('iface')
         ssid = self.current_ssid(iface)
         if ssid != TARGET_SSID:
+            self.dhcp_wait = 0.0
+        if ssid is None or (not connect and ssid != TARGET_SSID):
+            return None
+        if ssid and ssid != TARGET_SSID and os.getenv('BJTU_FORCE_WIFI') != '1':
+            self.set_state('保留当前无线网络')
+            return None
+        if ssid != TARGET_SSID:
             now = time.monotonic()
             if now >= self.next_wifi_attempt:
                 self.next_wifi_attempt = now + WIFI_CONNECT_COOLDOWN
                 log('尝试自动连接无线 %s（当前 SSID=%s）' % (TARGET_SSID, ssid or '未连接'))
-                self.connect_wifi(iface)
+                if self.connect_wifi(iface) and self.mode == 'auto' and self.prefer_wired:
+                    self.wifi_request = (iface, time.monotonic() + WIFI_CONNECT_COOLDOWN)
                 self.next_probe = 0.0
             self.set_state('等待连接 %s' % TARGET_SSID)
             return None
         path = {'kind': 'wireless', 'iface': iface, 'ifindex': wlan.get('ifindex'), 'ip': ''}
         if self.can_bind:
             path['ip'] = source_ip_for_path(path)
-            if not path['ip']:
-                path['ip'] = linux_iface_ipv4(iface)
         else:
             if linux_route_dev(PORTALS[0]) != iface:
                 self.set_state('默认路由不在 %s；请用 root 运行以绑定无线网卡' % iface)
@@ -678,55 +993,177 @@ class AutoLogin:
             path['ip'] = linux_iface_ipv4(iface)
         if not path['ip']:
             self.set_state('已连接 %s，等待获取 IPv4 地址' % TARGET_SSID)
-            if not IS_WINDOWS and time.monotonic() >= self.next_wifi_attempt:
-                self.next_wifi_attempt = time.monotonic() + WIFI_CONNECT_COOLDOWN
-                self.connect_wifi(iface)
+            # Do not restart association while DHCP is still negotiating.
+            if connect and not IS_WINDOWS:
+                now = time.monotonic()
+                if not self.dhcp_wait:
+                    self.dhcp_wait = now + 30
+                elif now >= self.dhcp_wait:
+                    self.dhcp_wait = now + 60
+                    self.connect_wifi(iface)
             return None
+        self.dhcp_wait = 0.0
         return path
 
+    def failed_probe(self, path):
+        key = path_key(path)
+        self.failures[key] = self.failures.get(key, 0) + 1
+        if self.failures[key] >= 3:
+            self.failures.pop(key)
+            self.preferred = None
+            if path['kind'] == 'wired':
+                self.wired_retry[key] = time.monotonic() + 300
+                self.wired_cache.clear()
+                self.next_probe = 0
+                log('有线连续三次探测失败，五分钟后重新评估')
+
+    def check_access(self, path):
+        key = path_key(path)
+        if path['kind'] == 'wired':
+            status = self.wired_portal(path, refresh=key in self.pending)
+            if not status:
+                return State.UNKNOWN, None
+            portal, logged_in = status
+            if not logged_in:
+                return State.CAPTIVE, portal
+        return self.external_access(path)
+
+    def external_access(self, path):
+        key = path_key(path)
+        received = False
+        for host, resource in [('www.baidu.com', '/'), ('www.msftconnecttest.com', '/connecttest.txt')]:
+            try:
+                cache_key = (key, host)
+                addr, stamp = self.dns_cache.get(cache_key, ('', 0))
+                if not addr or time.monotonic() - stamp >= 300:
+                    addr = resolve_host(host, path)
+                    self.dns_cache[cache_key] = (addr, time.monotonic())
+                response = http_request('GET', 'http://' + addr + resource, path=path,
+                                        headers={'Host': host}, timeout=HTTP_TIMEOUT, max_body=8192)
+            except NetError:
+                self.dns_cache.pop(cache_key, None)
+                continue
+            received = True
+            if path['kind'] == 'wireless':
+                info = captive_context(response, path['ip'])
+                if info['captive']:
+                    if not info['context']:
+                        return State.UNKNOWN, None
+                    return State.CAPTIVE, info['context']
+            if host == 'www.baidu.com':
+                loc = urlsplit(response.headers.get('Location', ''))
+                if (response.status_code in (301, 302, 303, 307, 308)
+                        and loc.scheme in ('http', 'https')
+                        and loc.hostname in ('www.baidu.com', 'baidu.com', 'm.baidu.com')):
+                    return State.ONLINE, None
+                if (response.status_code == 200 and re.search(
+                        r'<title[^>]*>\s*百度一下[，,]你就知道\s*</title>', response.text, re.I)):
+                    return State.ONLINE, None
+            elif response.status_code == 200 and response.text.strip() == 'Microsoft Connect Test':
+                return State.ONLINE, None
+        return (State.UNKNOWN if received else State.NETWORK_ERROR), None
+
+    def defer_login(self, key, reason):
+        count = self.rejections.get(key, 0)
+        delay = RETRY_DELAYS[min(count, len(RETRY_DELAYS) - 1)]
+        self.rejections[key] = count + 1
+        self.next_login[key] = time.monotonic() + delay
+        log('%s %s，%s 秒后允许重试' % (key[1], reason, delay))
+
+    def other_online(self, path):
+        # Read-only check, never connect, disconnect or submit on the alternate.
+        if path['kind'] == 'wired':
+            alternate = self.wifi_path(connect=False)
+            candidates = [alternate] if alternate else []
+        else:
+            candidates = []
+        candidates.extend(c for c in self.wired_candidates() if c['iface'] != path['iface'])
+        for other in candidates:
+            try:
+                state, _ = self.check_access(other)
+            except NetError:
+                continue
+            if state == State.ONLINE:
+                return other
+        return None
 
     def probe_and_auth(self, path):
-        key = (path['kind'], path['iface'])
+        key = path_key(path)
+        try:
+            state, context = self.check_access(path)
+        except NetError:
+            state, context = State.UNKNOWN, None
         now = time.monotonic()
-        dns_ip = ''
-        cached = self.dns_cache.get(path['iface'])
-        if cached and now - cached[1] < 300:
-            dns_ip = cached[0]
-        if not dns_ip:
-            dns_ip = resolve_host('www.baidu.com', path)
-            self.dns_cache[path['iface']] = (dns_ip, now)
-        response = http_request('GET', 'http://' + dns_ip + '/', path=path,
-                                headers={'Host': 'www.baidu.com'}, timeout=HTTP_TIMEOUT, max_body=8192)
-        location = response.headers.get('Location', '')
-        if response.status_code == 200 and 'baidu.com' in response.text.lower():
+        if state == State.ONLINE:
+            self.pending.clear()
+            self.next_login.pop(key, None)
+            self.rejections.pop(key, None)
+            self.unknown.pop(key, None)
             self.on_healthy(path, now)
-            return
-        if response.status_code in (301, 302, 303, 307, 308) and 'baidu.com' in location.lower():
-            self.on_healthy(path, now)
-            return
-        info = captive_context(response, path['ip'])
-        if info['captive']:
-            ac_part = (' ac=' + info['context']['ac']) if info['context'] else ''
-            log('外网仍被校园网网关拦截 ip=%s%s' % (path['ip'], ac_part))
-            if now >= self.next_login.get(key, 0.0):
-                self.next_login[key] = now + LOGIN_COOLDOWN
-                context = info['context']
-                if context:
-                    if not login_context(path, context):
-                        log('WLAN 上下文认证未成功，尝试通用 eportal 认证')
-                        login_generic(path)
-                else:
-                    log('未解析到 WLAN 上下文，尝试通用 eportal 认证')
-                    login_generic(path)
-            self.next_probe = time.monotonic() + HIJACK_RETRY_INTERVAL
-        else:
-            log('外网响应暂无法判断 HTTP=%s，保留现有认证会话' % response.status_code)
-            self.next_probe = time.monotonic() + PROBE_RETRY_INTERVAL
+            return state
+        if key in self.pending:
+            elapsed = now - self.pending[key]
+            remaining = next((t for t in VERIFY_DELAYS if t > elapsed), None)
+            if remaining is not None:
+                self.next_probe = self.pending[key] + remaining
+                return State.PENDING
+            self.pending.pop(key)
+            self.defer_login(key, '等待放行超时')
+            self.next_probe = now + PROBE_RETRY_INTERVAL
+            self.failed_probe(path)
+            return State.NETWORK_ERROR
+        self.next_probe = now + PROBE_RETRY_INTERVAL
+        self.wired_cache.pop(key, None)
+        if state != State.CAPTIVE:
+            self.unknown[key] = self.unknown.get(key, 0) + 1
+            if state == State.NETWORK_ERROR or self.unknown[key] >= 3:
+                self.failed_probe(path)
+            self.set_state('外网探测未确认联网，保留会话 ' + path['iface'])
+            return state
+        self.unknown.pop(key, None)
+        if now < max(self.next_login.get(key, 0), self.auth_pause):
+            return State.COOLDOWN
+        if any(k != key and now < started + VERIFY_DELAYS[-1]
+               for k, started in self.pending.items()):
+            self.next_probe = now + CHECK_INTERVAL
+            return State.COOLDOWN
+        alternate = self.other_online(path)
+        if alternate:
+            self.preferred = path_key(alternate)
+            self.wired_retry.pop(self.preferred, None)
+            self.next_probe = 0
+            self.set_state('保留已联网接口，跳过第二次认证 ' + alternate['iface'])
+            return State.COOLDOWN
+        try:
+            if path['kind'] == 'wired':
+                login_wired(path, context)
+            else:
+                login_wireless(path, context)
+        except (AuthRejected, ssl.SSLCertVerificationError) as exc:
+            category = rejection_type(str(exc)) if isinstance(exc, AuthRejected) else 'tls'
+            if category == 'credentials':
+                self.auth_pause = float('inf')
+                log('账号或密码错误，更新凭据后重启')
+            elif category == 'account':
+                self.auth_pause = time.monotonic() + ACCOUNT_COOLDOWN
+                log('账号状态受限，暂停认证 30 分钟')
+            else:
+                self.defer_login(key, '证书验证失败' if category == 'tls' else '认证暂未成功')
+                self.failed_probe(path)
+            return State.REJECTED
+        self.wired_cache.pop(key, None)
+        self.pending[key] = time.monotonic()
+        self.next_probe = self.pending[key] + VERIFY_DELAYS[0]
+        log('已提交认证，等待网关放行 ' + path['iface'])
+        return State.PENDING
 
     def on_healthy(self, path, now):
-        key = (path['kind'], path['iface'])
-        if now - self.heartbeat.get(key, 0.0) >= HEARTBEAT_INTERVAL:
-            log('外网直连验证通过（百度真实页面） %s iface=%s ip=%s' %
+        key = path_key(path)
+        self.failures.pop(key, None)
+        if path['kind'] == 'wireless':
+            self.preferred = key
+        if key not in self.heartbeat or now - self.heartbeat[key] >= HEARTBEAT_INTERVAL:
+            log('外网直连验证通过 %s iface=%s ip=%s' %
                 ('有线' if path['kind'] == 'wired' else '无线', path['iface'], path['ip']))
             self.heartbeat[key] = now
         self.next_probe = time.monotonic() + PROBE_INTERVAL
@@ -734,25 +1171,31 @@ class AutoLogin:
     def run(self):
         if not singleton():
             log('统一认证脚本已有实例，本次退出')
-            return
+            return 2
         if not USER_ACCOUNT or not USER_PASSWORD:
             log('未配置账号密码：请设置环境变量 BJTU_USER_ACCOUNT/BJTU_USER_PASSWORD 或创建 credentials.json')
-            return
+            return 2
         once = '--once' in sys.argv
         user = os.environ.get('USER', os.environ.get('USERNAME', '?'))
-        log('BJTU 自动登录 V4 启动 PID=%s user=%s os=%s；优先有线，其次自动连接无线 %s' %
-            (os.getpid(), user, 'windows' if IS_WINDOWS else 'linux', TARGET_SSID))
+        if self.mode not in ('auto', 'wired', 'wireless'):
+            log('BJTU_MODE 无效，暂停认证；请设置 auto、wired 或 wireless 后重启')
+            if once:
+                return 2
+        log('BJTU 自动登录 V4.1 启动 PID=%s user=%s os=%s mode=%s auto_wifi=%s' %
+            (os.getpid(), user, 'windows' if IS_WINDOWS else 'linux', self.mode,
+             self.auto_wifi and self.mode in ('auto', 'wireless')))
         while True:
             try:
                 path = self.choose_path()
                 if not path:
                     self.current_key = None
                     if once:
-                        return
+                        return 3
                     time.sleep(CHECK_INTERVAL)
                     continue
-                key = (path['kind'], path['iface'], path['ip'])
+                key = path_key(path)
                 if key != self.current_key:
+                    self.dns_cache.clear()
                     self.current_key = key
                     self.next_probe = 0.0
                     self.last_state = None
@@ -763,12 +1206,14 @@ class AutoLogin:
                 current = time.monotonic()
                 if current < self.next_probe:
                     if once:
-                        return
+                        return 3
                     time.sleep(CHECK_INTERVAL)
                     continue
-                self.probe_and_auth(path)
+                status = self.probe_and_auth(path)
+                if status != State.ONLINE:
+                    self.heartbeat.pop(key, None)
                 if once:
-                    return
+                    return 0 if status == State.ONLINE else 4
                 time.sleep(CHECK_INTERVAL)
             except Exception as exc:
                 log('网络检测异常: %s；不主动注销，稍后重试' % type(exc).__name__)
@@ -780,7 +1225,7 @@ class AutoLogin:
 
 
 if __name__ == '__main__':
-    AutoLogin().run()
+    sys.exit(AutoLogin().run())
 
 
 

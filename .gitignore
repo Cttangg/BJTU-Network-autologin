@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 autologin.log
+autologin.log.old
 worker-console.log
 log/
 backup/

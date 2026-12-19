@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
-$AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$SourceDir = Split-Path -Parent $PSScriptRoot
+$AppDir = Join-Path $env:LOCALAPPDATA 'BJTU-Autologin'
 $Script = Join-Path $AppDir 'autologin_v4.py'
 $CredFile = Join-Path $AppDir 'credentials.json'
 $TaskName = 'BJTU-Autologin'
@@ -11,9 +12,12 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Write-Host '[X] 请以管理员身份运行 install.bat'
     exit 1
 }
-if (-not (Test-Path -LiteralPath $Script)) {
-    Write-Host "[X] 找不到 $Script"
-    exit 1
+foreach ($leaf in 'autologin_v4.py', 'bjtu-intermediate.pem') {
+    $source = Join-Path $SourceDir $leaf
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        Write-Host "[X] 找不到 $source"
+        exit 1
+    }
 }
 
 function Find-Pythonw {
@@ -75,6 +79,39 @@ if (-not $Pythonw) {
 }
 Write-Host "[OK] pythonw: $Pythonw"
 
+# Limit permissions only inside the runtime directory.
+if (-not (Test-Path -LiteralPath $AppDir)) {
+    New-Item -ItemType Directory -Path $AppDir | Out-Null
+}
+function Protect-BjtuPath([string]$Location) {
+    $item = Get-Item -LiteralPath $Location -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in runtime directory' }
+    $acl = Get-Acl -LiteralPath $Location
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($entry in @($acl.Access)) { $acl.RemoveAccessRuleSpecific($entry) }
+    $flags = if ($item.PSIsContainer) { 'ContainerInherit,ObjectInherit' } else { 'None' }
+    foreach ($sid in @($identity.User, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+                        [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', $flags, 'None', 'Allow'))
+    }
+    Set-Acl -LiteralPath $Location -AclObject $acl
+}
+Protect-BjtuPath $AppDir
+foreach ($leaf in 'autologin_v4.py','bjtu-intermediate.pem','credentials.json','autologin.log','autologin.log.old') {
+    $dest = Join-Path $AppDir $leaf
+    if (Test-Path -LiteralPath $dest) { Protect-BjtuPath $dest }
+}
+if ($SourceDir -ne $AppDir) {
+    foreach ($leaf in 'autologin_v4.py','bjtu-intermediate.pem') {
+        Copy-Item -LiteralPath (Join-Path $SourceDir $leaf) -Destination $AppDir -Force
+    }
+    $previous = Join-Path $SourceDir 'credentials.json'
+    if ((Test-Path -LiteralPath $previous) -and !(Test-Path -LiteralPath $CredFile)) {
+        Copy-Item -LiteralPath $previous -Destination $CredFile
+    }
+}
+
 # 1. 凭据
 if (-not (Test-Path -LiteralPath $CredFile)) {
     $account = Read-Host '请输入学号/工号'
@@ -89,26 +126,14 @@ if (-not (Test-Path -LiteralPath $CredFile)) {
     if (-not $password) { Write-Host '[X] 密码不能为空'; exit 1 }
     $json = @{ user_account = $account; user_password = $password } | ConvertTo-Json
     [System.IO.File]::WriteAllText($CredFile, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
-    try {
-        $acl = Get-Acl -LiteralPath $CredFile
-        $acl.SetAccessRuleProtection($true, $false)
-        $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
-        $allow = [System.Security.AccessControl.AccessControlType]::Allow
-        $sids = @($identity.User,
-                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')),
-                  (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
-        foreach ($sid in $sids) {
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $allow)
-            $acl.AddAccessRule($rule)
-        }
-        Set-Acl -LiteralPath $CredFile -AclObject $acl
-    } catch { }
     Write-Host "[OK] 凭据已写入 $CredFile"
 } else {
     Write-Host '[OK] 检测到已有 credentials.json，保持不变'
 }
 
-# 2. WiFi 配置：添加开放的 web.wlan.bjtu profile（自动连接）
+Protect-BjtuPath $CredFile
+
+# 2. WiFi 配置：添加开放的 web.wlan.bjtu profile（由脚本按需连接）
 $profileXml = @'
 <?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
@@ -119,7 +144,7 @@ $profileXml = @'
         </SSID>
     </SSIDConfig>
     <connectionType>ESS</connectionType>
-    <connectionMode>auto</connectionMode>
+    <connectionMode>manual</connectionMode>
     <MSM>
         <security>
             <authEncryption>
@@ -136,7 +161,7 @@ try {
     [System.IO.File]::WriteAllText($profilePath, $profileXml, (New-Object System.Text.UTF8Encoding($false)))
     $null = & netsh wlan add profile filename="$profilePath" user=all 2>&1
     if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK] 已添加 WiFi 配置 $Ssid（开放网络，自动连接）"
+        Write-Host "[OK] 已添加 WiFi 配置 $Ssid（开放网络，由脚本按需连接）"
     } else {
         Write-Host "[!] 添加 WiFi 配置返回 $LASTEXITCODE（可能已存在或本机无无线网卡）"
     }
@@ -152,7 +177,7 @@ $registered = $false
 try {
     $action = New-ScheduledTaskAction -Execute $Pythonw -Argument ('"' + $Script + '"') -WorkingDirectory $AppDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
+    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Force -ErrorAction Stop | Out-Null
     $registered = $true
@@ -182,7 +207,11 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction Silently
     Where-Object { $_.CommandLine -like '*autologin_v4.py*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
-Start-Process -FilePath $Pythonw -ArgumentList ('"' + $Script + '"') -WorkingDirectory $AppDir -WindowStyle Hidden
+if ($registered) {
+    Start-ScheduledTask -TaskName $TaskName
+} else {
+    Start-Process -FilePath $Pythonw -ArgumentList ('"' + $Script + '"') -WorkingDirectory $AppDir -WindowStyle Hidden
+}
 
 Write-Host ''
 Write-Host '[OK] 安装完成并已启动'
