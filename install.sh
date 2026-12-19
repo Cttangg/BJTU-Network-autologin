@@ -78,11 +78,14 @@ if ! "$PYTHON_BIN" -I -c 'import ssl, sys; ssl.create_default_context().load_ver
     exit 1
 fi
 
+configure_nm=0
 configure_wpa=0
 if compgen -G '/sys/class/net/*/wireless' >/dev/null || compgen -G '/sys/class/net/*/phy80211' >/dev/null; then
     if systemctl is-active --quiet NetworkManager; then
         if ! has_cmd nmcli; then
             echo "[!] NetworkManager 已启动但找不到 nmcli，请检查无线配置" >&2
+        elif [ "${BJTU_KEEP_NETWORK:-0}" != 1 ]; then
+            configure_nm=1
         fi
     elif [ "${BJTU_KEEP_NETWORK:-0}" != 1 ]; then
         if ! has_cmd wpa_cli; then
@@ -139,7 +142,25 @@ fi
 
 chown root:root "$CRED_FILE"
 chmod 600 "$CRED_FILE"
-# 2. WiFi：确保 web.wlan.bjtu 已配置，开机自动连接（有线存在时脚本会优先使用有线）
+# 2. WiFi：保留用户已有配置，不在安装时切换网络。
+configure_nm_wifi() {
+    local profiles uuid type existing
+    profiles=$(nmcli -t -f UUID,TYPE connection show) || return 1
+    while IFS=: read -r uuid type; do
+        [[ "$type" == 802-11-wireless || "$type" == wifi ]] || continue
+        existing=$(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid") || return 1
+        if [[ "$existing" == "$SSID" ]]; then
+            echo "[OK] NetworkManager 已配置 $SSID，保持不变"
+            return 0
+        fi
+    done <<< "$profiles"
+    nmcli connection add type wifi ifname '*' con-name "BJTU-$SSID" ssid "$SSID" \
+        connection.autoconnect no
+}
+
+if (( configure_nm )); then
+    configure_nm_wifi || echo "[!] 无法添加 NetworkManager 无线配置，请检查 nmcli" >&2
+fi
 if (( configure_wpa )); then
     if [ ! -f "$WPA_CONF" ]; then
         mkdir -p /etc/wpa_supplicant
@@ -173,7 +194,7 @@ fi
 # 3. systemd 服务：开机自启 + 崩溃自动重启
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=BJTU campus network auto login (V4.2-dev)
+Description=BJTU campus network auto login (V4.2)
 After=network.target
 Wants=network.target
 

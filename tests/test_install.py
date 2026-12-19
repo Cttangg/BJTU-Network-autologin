@@ -47,7 +47,7 @@ done
             part = part.replace('/etc/ssl/certs/ca-certificates.crt', tmp + '/ca.crt')
             env = dict(PATH=tmp, SOURCE_DIR=str(ROOT), PYTHON=sys.executable,
                        BJTU_KEEP_NETWORK=str(int(keep)), APT=apt)
-            return subprocess.run(['/bin/bash', '-euc', part + 'echo "wpa=$configure_wpa"'],
+            return subprocess.run(['/bin/bash', '-euc', part + 'echo "wpa=$configure_wpa nm=$configure_nm"'],
                                   cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   encoding='utf8')
 
@@ -65,11 +65,32 @@ done
         self.assertIn('wpa=1', p.stdout)
 
     def test_keep_network_and_networkmanager(self):
-        for keep, manager in ((False, True), (True, False)):
+        for keep, manager in ((False, True), (True, True), (True, False)):
             p = self.preflight(('python3', 'ip'), wifi=True, keep=keep, manager=manager)
             self.assertEqual(p.returncode, 0, p.stdout)
             self.assertNotIn('apt update', p.stdout)
-            self.assertIn('wpa=0', p.stdout)
+            self.assertIn('wpa=0 nm=' + str(int(manager and not keep)), p.stdout)
+
+    def test_nm_profile_is_manual_and_existing_ssid_is_preserved(self):
+        script = (ROOT / 'install.sh').read_text(encoding='utf8')
+        part = script[script.index('configure_nm_wifi()'):script.index('if (( configure_nm ));')]
+        mock = """
+SSID=web.wlan.bjtu
+nmcli() {
+    case "$1" in
+        -t) echo id:802-11-wireless ;;
+        -g) echo "$EXISTING" ;;
+        connection) echo "$*" ;;
+    esac
+}
+"""
+        for existing in ('home', 'web.wlan.bjtu'):
+            result = subprocess.check_output(['/bin/bash', '-euc', mock + part + 'configure_nm_wifi'],
+                                             env={'EXISTING': existing}, encoding='utf8')
+            if existing == 'home':
+                self.assertIn('ssid web.wlan.bjtu connection.autoconnect no', result)
+            else:
+                self.assertNotIn('connection add', result)
 
     def test_no_required_tools_stops_install(self):
         for apt in ('missing', 'fail'):

@@ -17,9 +17,9 @@
 
 ## 3.使用教程
 
-Windows 和 Linux 使用同一个 `autologin_v4.py`，需要 Python 3.7 或更高版本，无需另外安装 Python 包。请下载完整仓库，保留脚本同目录下的中间证书 `bjtu-intermediate.pem`。
+Windows 和 Linux 使用同一个 `autologin_v4.py`，需要 Python 3.7 或更高版本，无需另外安装 Python 包。请下载完整仓库，保留脚本同目录下的中间证书 `bjtu-intermediate.pem` 和 Windows 网卡模块 `bjtu_windows.py`。
 
-以前装过旧版的用户，请先停用原来的定时任务、启动项或服务，以免两个版本同时运行。
+从 V4.1 升级时，重新运行安装脚本即可。使用 V1～V3 的用户，请先停用原来的定时任务、启动项或服务，以免两个版本同时运行。
 
 ### 3.1 Windows
 
@@ -31,7 +31,7 @@ Windows 和 Linux 使用同一个 `autologin_v4.py`，需要 Python 3.7 或更�
 
 ### 3.2 Linux 服务器及树莓派
 
-适用于使用 systemd 的系统。以 Debian、Ubuntu 为例，先装好 Python 3 和 Git，再执行
+适用于使用 systemd 的系统。以 Debian、Ubuntu 为例，先装好 Git，再执行
 
 ```shell
 git clone https://github.com/Cttangg/BJTU-Network-autologin.git
@@ -39,7 +39,9 @@ cd BJTU-Network-autologin
 sudo bash install.sh
 ```
 
-按提示输入账号密码。安装脚本会尝试通过 apt 补齐缺少的网络工具，并注册 `bjtu-autologin` 服务。以后开机即可运行，不需要登录桌面。
+按提示输入账号密码。安装脚本会尝试通过 apt 补齐缺少的 Python 3 和网络工具，并注册 `bjtu-autologin` 服务。以后开机即可运行，不需要登录桌面。
+
+使用 NetworkManager 时，安装脚本会保留已有的校园 WiFi 配置。如果还没有，则添加一份由脚本按需连接的配置，安装时不切换网络。
 
 如果树莓派已经配好无线网，或只打算使用有线网，可将上面的安装命令换成下面这条，保留已有的无线配置。
 
@@ -52,7 +54,7 @@ sudo BJTU_KEEP_NETWORK=1 bash install.sh
 systemctl status bjtu-autologin
 
 # 查看日志
-sudo tail -f /opt/bjtu-autologin/autologin.log
+sudo journalctl -u bjtu-autologin -f
 
 # 停止服务并取消开机自启
 sudo bash uninstall.sh
@@ -70,7 +72,8 @@ sudo bash uninstall.sh
 2. 有线网：若校园网门户显示“上网登录页”，则通过 HTTPS 向 `/drcom/login` 提交认证。若显示“注销页”，则继续检查能否访问外网。
 3. 无线网：从登录跳转地址中取得 IP、MAC 和 AC 地址，核对本机 IP 后通过 ePortal 认证。认证成功后再检查外网是否已经放行。
 4. 拔掉网线后，如果没有连接其他 WiFi，脚本会尝试连接校园 WiFi。插回网线后，只有校园有线已登录且间隔至少 20 秒两次验证通过，才断开由脚本自动连接的校园 WiFi。
-5. 门户明确提示账号或密码错误时，脚本暂停认证。请查看安装目录下的 `autologin.log`，修改凭据后重启脚本。
+5. 开机时有线已连接但还没有拿到 IP，脚本会先等待 DHCP。电脑从休眠中唤醒后会重新检查联网状态。
+6. 门户明确提示账号或密码错误时，脚本暂停认证。请查看安装目录下的 `autologin.log`，修改凭据后重启脚本。
 
 ## 5.高级功能
 
@@ -84,6 +87,7 @@ sudo bash uninstall.sh
 | `BJTU_AUTO_CONNECT_WIFI` | `1` | 设为 `0` 后只认证已连接的校园 WiFi |
 | `BJTU_PREFER_WIRED` | `1` | 设为 `0` 后有线恢复时保留无线连接，适合通过无线 SSH 调试 |
 | `BJTU_FORCE_WIFI` | `0` | 设为 `1` 允许主动从其他 WiFi 切换到校园 WiFi |
+| `BJTU_ALLOW_LOGOUT` | `0` | 设为 `1` 后，仅在无线认证提示 IP 冲突且门户账号、IP 与本机一致时尝试注销该无线会话 |
 
 脚本将认证和联网检查绑定到选定的物理网卡，减少 TUN、VPN 等虚拟网卡的影响。指定网卡时请填接口名称，找不到时不会改用同类的其他网卡。
 
@@ -101,6 +105,7 @@ Environment=BJTU_WIRED_IFACE=eth0
 
 ## 6.更新日志
 
+- V4.2　改用 Windows 原生接口读取网卡状态，增加有线 DHCP 等待和休眠唤醒检查。Linux 安装时按需补齐依赖，支持 NetworkManager 无线配置和 journalctl 查看日志。
 - V4.1　有线和无线分别认证，增加外网检查、网卡选择及有线恢复后的自动切换，修复连接其他 WiFi 时反复尝试连接校园网的问题。
 - V4　合并 Windows 和 Linux 版本，使用 Python 标准库，支持有线和无线网络。
 - V3　增加 Linux 和树莓派无线认证，支持 systemd 开机自启。

@@ -27,6 +27,33 @@ class NetworkTests(unittest.TestCase):
     def response(self, code, text='', location=''):
         return SimpleNamespace(status_code=code, text=text, headers={'Location': location})
 
+    def test_conflict_logout_is_opt_in_and_bound_to_matching_session(self):
+        page = ("<title>注销页</title>uid='test';v4ip='10.1.1.2';// v4ip='192.168.100.100';\nauthlogoutport=801;"
+                "authlogoutpath='/eportal/?c=ACSetting&a=Logout&ver=1.0';"
+                "authlogoutparam='url=drappall';")
+        conflict = self.response(200, '{"result":0,"msg":"IP conflict"}')
+        context = m.captive_context(self.wlan_redirect, self.wifi['ip'])['context']
+        for opt, body, count in [('0', page, 1), ('1', page.replace('test', 'other'), 2),
+                                 ('1', page.replace('.2', '.20'), 2), ('1', page.replace('801', '802'), 2),
+                                 ('1', page.replace('Logout', 'Other'), 2), ('1', page + "v4ip='1.2.3.4';", 2), ('1', page, 3)]:
+            with self.subTest(opt=opt, count=count), patch.dict(m.os.environ, BJTU_ALLOW_LOGOUT=opt):
+                m.http_request.reset_mock()
+                m.http_request.side_effect = [conflict, self.response(200, body), self.response(200)]
+                with self.assertRaises(m.AuthRejected):
+                    m.login_wireless(self.wifi, context)
+                self.assertEqual(m.http_request.call_count, count)
+                for args, kwargs in m.http_request.call_args_list:
+                    self.assertIs(kwargs['path'], self.wifi)
+                if count == 3:
+                    self.assertEqual(args[1], 'http://10.10.42.3:801/eportal/?c=ACSetting&a=Logout&ver=1.0&url=drappall')
+                    self.assertEqual(kwargs['headers'], {'Host': 'login.bjtu.edu.cn:801'})
+
+    def test_conflict_cleanup_never_touches_wired_or_other_hosts(self):
+        with patch.dict(m.os.environ, BJTU_ALLOW_LOGOUT='1'):
+            self.assertFalse(m.clear_wireless_conflict(self.path, m.PORTALS[0]))
+            self.assertFalse(m.clear_wireless_conflict(self.wifi, 'example.com'))
+            m.http_request.assert_not_called()
+
     def test_captive_precedes_baidu(self):
         portal = self.wlan_redirect.headers['Location'] + '&url=http://www.baidu.com'
         for response in [self.response(302, location=portal), self.response(200, portal)]:

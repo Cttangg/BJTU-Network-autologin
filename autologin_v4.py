@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""BJTU campus network auto-login V4.2-dev (Windows / Linux, Python 3.7+, stdlib only).
+"""BJTU campus network auto-login V4.2 (Windows / Linux, Python 3.7+, stdlib only).
 
 Network policy:
   1. Prefer a wired connection to the BJTU campus "web" network when a physical
@@ -430,6 +430,40 @@ def accepted(result):
     raise AuthRejected(str(result.get('msg', '')))
 
 
+def clear_wireless_conflict(path, portal):
+    """Only clear the current user's verified WLAN session on explicit opt-in."""
+    if (os.getenv('BJTU_ALLOW_LOGOUT') != '1' or path['kind'] != 'wireless'
+            or portal not in PORTALS or not USER_ACCOUNT or not path.get('ip')):
+        return False
+    host = 'login.bjtu.edu.cn'
+    try:
+        page = http_request('GET', 'https://' + portal + '/', path=path,
+                            headers={'Host': host}, timeout=5)
+        # The portal exposes uid and v4ip as quoted JS assignments.
+        # The same line includes a commented example with a second v4ip.
+        assignments = '\n'.join(line.partition('//')[0] for line in page.text.splitlines())
+
+        def matches(field, value):
+            return re.findall(r"\b" + field + r"""\s*=\s*['"]([^'"]+)['"]""", assignments) == [value]
+
+        endpoint = '/eportal/?c=ACSetting&a=Logout&ver=1.0'
+        if (page.status_code != 200 or not re.search(r'<title>\s*注销页\s*</title>', page.text, re.I)
+                or not matches('uid', USER_ACCOUNT) or not matches('v4ip', path['ip'])
+                or not matches('authlogoutpath', endpoint)
+                or not matches('authlogoutparam', 'url=drappall')
+                or not re.search(r'\bauthlogoutport\s*=\s*801\s*;', assignments)):
+            log('无线认证 IP 冲突，无法确认本机会话，跳过注销')
+            return False
+        # Port 801 receives no credentials, cookies or arbitrary redirect URL.
+        http_request('GET', 'http://' + portal + ':801' + endpoint + '&url=drappall',
+                     path=path, headers={'Host': host + ':801'}, timeout=5)
+        log('已请求注销本机无线会话，稍后重新探测')
+        return True
+    except NetError:
+        log('无线会话清理请求失败')
+        return False
+
+
 def login_wireless(path, context):
     if path['kind'] != 'wireless' or not context or context['ip'] != path['ip']:
         raise ValueError('Missing matching WLAN context')
@@ -448,19 +482,10 @@ def login_wireless(path, context):
             result = parse_result(response)
             if (os.getenv('BJTU_ALLOW_LOGOUT') == '1' and context['ip'] == path['ip']
                     and 'IP conflict' in str(result.get('msg', ''))):
-                try:
-                    cleared = http_request('GET', 'https://' + portal + '/drcom/logout?callback=jsonpReturn',
-                                           path=path, headers={'Host': 'login.bjtu.edu.cn'}, timeout=5)
-                    cleanup = parse_result(cleared)
-                    ok = cleanup.get('result') in (1, '1', 'ok')
-                    log('无线认证 IP 冲突，旧会话清理' + ('成功' if ok else '未确认'))
-                except ssl.SSLCertVerificationError:
-                    raise
-                except Exception:
-                    log('无线认证 IP 冲突，清理旧会话失败')
-                time.sleep(3)
-                response = http_request('GET', api, path=path, headers=headers, timeout=6)
-                result = parse_result(response)
+                if not clear_wireless_conflict(path, portal):
+                    raise AuthRejected('IP conflict')
+                # Re-probe on the next cycle instead of reusing a stale AC/MAC.
+                raise AuthRejected('wireless session cleared')
             return accepted(result)
         except (AuthRejected, ssl.SSLCertVerificationError):
             raise
@@ -1278,7 +1303,7 @@ class AutoLogin:
             log('BJTU_MODE 无效，暂停认证；请设置 auto、wired 或 wireless 后重启')
             if once:
                 return 2
-        log('BJTU 自动登录 V4.2-dev 启动 PID=%s os=%s mode=%s auto_wifi=%s' %
+        log('BJTU 自动登录 V4.2 启动 PID=%s os=%s mode=%s auto_wifi=%s' %
             (os.getpid(), 'windows' if IS_WINDOWS else 'linux', self.mode,
              self.auto_wifi and self.mode in ('auto', 'wireless')))
         starting = not once
