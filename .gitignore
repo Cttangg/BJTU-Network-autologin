@@ -13,3 +13,5 @@ logs/
 .credentials.json.*
 .config.json.*
 .status.json.*
+.config.lock
+/windows/.bjtu-path

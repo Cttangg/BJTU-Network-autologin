@@ -1,6 +1,7 @@
 ﻿param(
     [ValidateSet('install','start','stop','restart','enable','disable','uninstall')]
-    [string]$Action = 'install'
+    [string]$Action = 'install',
+    [switch]$Repair
 )
 $ErrorActionPreference = 'Stop'
 $AppDir = Split-Path -Parent $PSScriptRoot
@@ -9,6 +10,90 @@ $Script = Join-Path $AppDir 'autologin_v4.py'
 $Manager = Join-Path $AppDir 'bjtu.py'
 $TaskArgs = '-I -B "' + $Script + '"'
 $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+# Keep the unexpanded PATH and its registry type (e.g. %USERPROFILE%).
+$BinDir = Join-Path $PSScriptRoot 'bin'
+$PathReceipt = Join-Path $PSScriptRoot '.bjtu-path'
+
+function Read-UserPath {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    try {
+        if ($key) {
+            $value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+            if ($null -ne $value) {
+                $script:PathKind = $key.GetValueKind('Path')
+                return [string]$value
+            }
+        }
+        $script:PathKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        return ''
+    } finally { if ($key) { $key.Dispose() } }
+}
+
+function Write-UserPath([string]$Value) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        if ($Value) { $key.SetValue('Path', $Value, $script:PathKind) }
+        else { $key.DeleteValue('Path', $false) }
+    } finally { $key.Dispose() }
+    try {
+        if (!('BjtuEnvironment' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BjtuEnvironment {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w,
+        string data, uint flags, uint timeout, out UIntPtr result);
+}
+"@
+        }
+        $result = [UIntPtr]::Zero
+        [void][BjtuEnvironment]::SendMessageTimeout([IntPtr]65535, 26, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result)
+    } catch { Write-Warning '请重新登录以刷新终端环境变量。' }
+}
+
+function Register-BjtuCommand {
+    if ($BinDir -match '[;%]') { throw '安装路径包含分号或百分号，无法安全注册命令。' }
+    $entry = Join-Path $BinDir 'bjtu.cmd'
+    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { throw '缺少 windows\bin\bjtu.cmd' }
+    & $entry --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'bjtu 命令无法启动，请检查 py.exe 或 python.exe 是否在 PATH 中。' }
+    $other = Get-Command bjtu -All -ErrorAction SilentlyContinue | Where-Object {
+        $_.Source -ne $entry -and $_.Source -ne (Join-Path $AppDir 'bjtu.bat')
+    }
+    if ($other) { throw '已有其他同名 bjtu 命令，未修改 PATH。' }
+    $raw = Read-UserPath
+    foreach ($part in ($raw -split ';')) {
+        if ([Environment]::ExpandEnvironmentVariables($part.Trim().Trim('"')).TrimEnd('\') -eq $BinDir) { return }
+    }
+    $updated = if ($raw) { "$raw;$BinDir" } else { $BinDir }
+    if ($updated.Length -ge 32767) { throw '用户 PATH 长度超限。' }
+    $hadReceipt = Test-Path -LiteralPath $PathReceipt
+    if (!$hadReceipt) { [IO.File]::WriteAllText($PathReceipt, $BinDir) }
+    elseif ([IO.File]::ReadAllText($PathReceipt) -ne $BinDir) { throw '命令注册记录与安装目录不符。' }
+    try { Write-UserPath $updated }
+    catch {
+        if (!$hadReceipt) { Remove-Item -LiteralPath $PathReceipt }
+        throw
+    }
+}
+
+function Unregister-BjtuCommand {
+    if (!(Test-Path -LiteralPath $PathReceipt -PathType Leaf)) { return }
+    if ([IO.File]::ReadAllText($PathReceipt) -ne $BinDir) { throw '命令注册记录不匹配，保留 PATH。' }
+    $raw = Read-UserPath
+    $parts = [Collections.Generic.List[string]]::new()
+    foreach ($part in ($raw -split ';')) { $parts.Add($part) }
+    for ($i = $parts.Count - 1; $i -ge 0; $i--) {
+        if ($parts[$i] -eq $BinDir) {
+            $parts.RemoveAt($i)
+            Write-UserPath ($parts -join ';')
+            break
+        }
+    }
+    Remove-Item -LiteralPath $PathReceipt
+}
 
 function Get-BjtuTask {
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
@@ -21,19 +106,33 @@ function Get-BjtuTask {
     return $existing
 }
 
+function Test-BjtuWorker {
+    # Task Scheduler can report Ready while pythonw still holds the singleton mutex.
+    $workers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction Stop
+    foreach ($worker in $workers) {
+        if ($worker.CommandLine -and $worker.CommandLine.EndsWith(" $TaskArgs", [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Stop-BjtuTask {
     if ((Get-BjtuTask).State -eq 'Running') {
         Stop-ScheduledTask -TaskName $TaskName -TaskPath '\'
-        for ($i=0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 200
-            if ((Get-BjtuTask).State -ne 'Running') { return }
-        }
-        throw '后台未正常停止'
     }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ((Get-BjtuTask).State -notin 'Running','Queued' -and !(Test-BjtuWorker)) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt 30)
+    throw '当前目录的后台未正常停止，已取消后续操作。'
 }
 
 function Add-BjtuWirelessProfile {
-    $Ssid = (Get-Content -Raw -LiteralPath (Join-Path $AppDir 'config.json') -Encoding UTF8 | ConvertFrom-Json).ssid
+    $config = (Get-Content -Raw -LiteralPath (Join-Path $AppDir 'config.json') -Encoding UTF8 | ConvertFrom-Json)
+    if ($config.mode -eq "wired" -or !$config.auto_connect_wifi -or $env:BJTU_KEEP_NETWORK -eq "1") { return }
+    $Ssid = $config.ssid
     if ($Ssid -ne 'web.wlan.bjtu') { return }
     $null = & netsh.exe wlan show profile "name=$Ssid" 2>&1
     if ($LASTEXITCODE -eq 0) { return }
@@ -128,31 +227,70 @@ function Find-Pythonw {
 
 $task = Get-BjtuTask
 if ($Action -eq 'install') {
+    Write-Host '[1/5] 检查 Python 和安装目录'
     $Pythonw = Find-Pythonw
     if (!$Pythonw) { throw '请先安装 Python 3.7 或更高版本' }
     $Python = Join-Path (Split-Path -Parent $Pythonw) 'python.exe'
-    foreach ($file in 'bjtu.py','autologin_v4.py','bjtu_config.py','bjtu_runtime.py','bjtu_windows.py','bjtu_tui.py','bjtu_terminal.py','bjtu-intermediate.pem') {
+    foreach ($file in 'bjtu.bat','windows\bin\bjtu.cmd','bjtu.py','autologin_v4.py','bjtu_config.py','bjtu_runtime.py','bjtu_windows.py','bjtu_tui.py','bjtu_terminal.py','bjtu-intermediate.pem') {
         if (!(Test-Path -LiteralPath (Join-Path $AppDir $file) -PathType Leaf)) { throw "缺少 $file" }
     }
+    if ($task -and !$Repair -and ![Console]::IsInputRedirected) {
+        & $Python -I -B $Manager maintenance
+        if ($LASTEXITCODE -ne 10) { exit $LASTEXITCODE }
+    }
+    Write-Host '[2/5] 检测网卡'
+    & $Python -I -B $Manager devices
+    if ($LASTEXITCODE -ne 0) { throw '管理程序启动失败' }
+    Write-Host '[3/5] 检查配置和凭据'
     & $Python -I -B $Manager init
     if ($LASTEXITCODE -ne 0) { throw '初始化失败' }
-    try { Add-BjtuWirelessProfile } catch { Write-Warning '无线配置不可用，请按需手动连接。' }
-    if ($task) { Stop-BjtuTask }
+    Write-Host '[4/5] 配置当前用户登录任务'
+    $wasRunning = $task -and $task.State -eq 'Running'
+    $created = $false
+    $replaced = $false
     $job = New-ScheduledTaskAction -Execute $Pythonw -Argument $TaskArgs -WorkingDirectory $AppDir
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
-    if ($task) { $trigger.Enabled = $task.Triggers[0].Enabled }
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $TaskName -Action $job -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
-    Start-Sleep -Seconds 2
-    if ((Get-BjtuTask).State -ne 'Running') { throw '后台未运行，请查看 logs 目录并检查其他实例。' }
+    if ($task) { Stop-BjtuTask }
+    try {
+        if ($task) {
+            if ($task.Actions[0].Execute -ne $Pythonw) {
+                Set-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $job | Out-Null
+                $replaced = $true
+            }
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+            $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+            Register-ScheduledTask -TaskName $TaskName -Action $job -Trigger $trigger -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+            $created = $true
+        }
+        Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
+        Write-Host '[5/5] 确认后台和网络状态'
+        & $Python -I -B $Manager verify
+        if ($LASTEXITCODE -ne 0 -or (Get-BjtuTask).State -ne 'Running') {
+            throw '后台未就绪，请检查 logs 目录及其他实例'
+        }
+        Register-BjtuCommand
+    } catch {
+        $failure = $_
+        Write-Warning '安装失败，正在恢复任务状态。当前目录中的配置和凭据已保留。'
+        if ($created -or $task) {
+            Stop-BjtuTask
+            if ($created) {
+                Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
+            } elseif ($replaced) {
+                Set-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $task.Actions | Out-Null
+            }
+            if ($wasRunning) { Start-ScheduledTask -TaskName $TaskName -TaskPath '\' }
+        }
+        throw $failure
+    }
+    try { Add-BjtuWirelessProfile } catch { Write-Warning '无线配置不可用，请按需手动连接。' }
     Write-Host "[OK] 已在当前目录启动 $AppDir"
-    Write-Host "运行 bjtu.bat 打开管理界面"
+    Write-Host "请重新打开 CMD 或 PowerShell，输入 bjtu 进入管理界面，输入 bjtu status 查看状态。"
     exit 0
 }
 if (!$task) {
-    if ($Action -eq 'uninstall') { exit 0 }
+    if ($Action -eq 'uninstall') { Unregister-BjtuCommand; exit 0 }
     throw '当前目录尚未安装，请先运行 install.bat'
 }
 if ($Action -in 'stop','restart','uninstall') { Stop-BjtuTask }
@@ -164,5 +302,6 @@ if ($Action -in 'enable','disable') {
 }
 if ($Action -eq 'uninstall') {
     Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
-    Write-Host '[OK] 已移除当前目录的登录任务。'
+    Unregister-BjtuCommand
+    Write-Host '[OK] 已移除登录任务和命令注册，已打开的终端需重启后生效。'
 }

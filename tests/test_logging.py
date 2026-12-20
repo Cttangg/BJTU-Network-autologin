@@ -63,7 +63,7 @@ class LogTests(unittest.TestCase):
         info = dict(ip='10.0.0.1', mac='112233445566', ac='10.0.0.2', query='')
         a.check_access = Mock(return_value=(m.State.CAPTIVE, info))
         p = dict(kind='wireless', iface='WLAN', ip=info['ip'])
-        with patch.object(m, 'http_request'), patch.object(
+        with patch.object(m, 'http_request', return_value=Mock(status_code=200)), patch.object(
                 m, 'parse_result', return_value={'result': 0, 'msg': 'server-supplied-text'}):
             self.assertEqual(a.probe_and_auth(p), m.State.REJECTED)
         self.assertNotIn('server-supplied-text', self.journal.getvalue())

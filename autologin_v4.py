@@ -19,6 +19,7 @@ BJTU_USER_ACCOUNT / BJTU_USER_PASSWORD environment variables.
 
 import ast
 import html
+from html.parser import HTMLParser
 from enum import Enum, auto
 from functools import lru_cache
 import http.client
@@ -197,6 +198,10 @@ def singleton():
 
 
 class AuthRejected(Exception):
+    pass
+
+
+class PortalUnavailable(AuthRejected):
     pass
 
 
@@ -393,17 +398,46 @@ def mask_text(text):
     return text
 
 
+class PortalRedirects(HTMLParser):
+    """Read refresh URLs as data. Never execute scripts or follow the supplied host."""
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'meta':
+            return
+        attrs = dict(attrs)
+        if (attrs.get('http-equiv') or '').strip().lower() == 'refresh':
+            match = re.match(r'\s*[0-9.]+\s*;\s*url\s*=\s*(.+)', attrs.get('content') or '', re.I)
+            if match:
+                self.urls.append(match.group(1).strip().strip("'\""))
+
+
 def captive_context(response, own_ip):
     text = response.text
     candidates = [response.headers.get('Location', '')]
     candidates.extend(re.findall(r"""(?:location\.href\s*=\s*|href\s*=\s*)["']([^"']+)""", text, re.I))
+    candidates.extend(re.findall(r"""\blocation\.replace\s*\(\s*["']([^"']+)["']\s*\)""", text, re.I))
+    if '<meta' in text.lower():
+        redirects = PortalRedirects()
+        try:
+            redirects.feed(text)
+        except (AssertionError, ValueError):
+            pass
+        candidates.extend(redirects.urls)
     if text.strip().startswith(('http://', 'https://')) and not re.search(r'\s', text.strip()):
         candidates.append(text.strip())
     captive = False
     for candidate in candidates:
         if not candidate:
             continue
-        parsed = urlsplit(html.unescape(candidate))
+        try:
+            parsed = urlsplit(html.unescape(candidate))
+        except ValueError:
+            continue
+        if parsed.scheme not in ('http', 'https', '') or parsed.username is not None:
+            continue
         if parsed.hostname not in ('login.bjtu.edu.cn',) + PORTALS:
             continue
         query = parse_qs(parsed.query)
@@ -428,8 +462,12 @@ def captive_context(response, own_ip):
 def rejection_type(message):
     # BJTU WLAN: result=0, ret_code=1. Do not classify by ret_code alone.
     text = re.sub(r'\s+', ' ', message.strip()).rstrip('!！。.')
-    if re.fullmatch(r'(?:账号|帐号|用户名)或密码错误(?:[，,]请检查)?|密码错误|'
-                    r'bad password|invalid credentials|incorrect password', text, re.I):
+    if re.fullmatch(
+            r'(?:(?:(?:账[号户]|帐号|用户名|用户)(?:或|和|与|/))?密码(?:错误|不正确|有误)|'
+            r'(?:账[号户]|帐号|用户名|用户)(?:不存在|错误|不正确|有误))'
+            r'(?:[，,]\s*请(?:重新输入|检查(?:账号和密码)?|重试))?|'
+            r'bad password|invalid credentials|incorrect password|invalid username or password|'
+            r'user(?:name)? (?:not found|does not exist)', text, re.I):
         return 'credentials'
     if re.search(r'欠费|已冻结|已锁定|已停用|达到.{0,6}上限|设备数超限', text):
         return 'account'
@@ -491,6 +529,10 @@ def login_wireless(path, context):
         api = 'https://' + portal + ':802/eportal/portal/login?' + urlencode(params)
         try:
             response = http_request('GET', api, path=path, headers=headers, timeout=6)
+            # Only transport and server failures may try the other fixed portal.
+            if 500 <= response.status_code < 600:
+                log('无线门户暂不可用 HTTP %s' % response.status_code)
+                continue
             result = parse_result(response)
             if (flag('allow_logout') and context['ip'] == path['ip']
                     and 'IP conflict' in str(result.get('msg', ''))):
@@ -519,6 +561,8 @@ def login_wired(path, portal):
     url = 'https://' + portal + '/drcom/login?' + urlencode(params)
     try:
         response = http_request('GET', url, path=path, timeout=6)
+        if 500 <= response.status_code < 600:
+            raise PortalUnavailable('Dr.COM server unavailable')
         result = parse_result(response)
     except (NetError, SyntaxError, ValueError) as exc:
         raise AuthRejected('Dr.COM response unavailable') from exc
@@ -586,6 +630,8 @@ def suspended_seconds():
 
 class AutoLogin:
     def __init__(self):
+        self.route_policy = None
+        self.wired_prefixes = tuple(OPTIONS.get('wired_prefixes', ['172.']))
         self.mode = os.getenv('BJTU_MODE', OPTIONS.get('mode', 'auto')).strip().lower()
         self.auto_wifi = flag('auto_connect_wifi', True)
         self.prefer_wired = flag('prefer_wired', True)
@@ -610,12 +656,15 @@ class AutoLogin:
         self.address_deadline = None
         self.fast_probe_until = 0.0
         self.wired_cache = {}
+        self.failed_portal = {}
         self.failures = {}
         self.wired_retry = {}
         self.auth_pause = 0
         self.auth_error = None
         self.rejections = {}
         self.pending = {}
+        self.release_deadline = 0.0
+        self.login_verified = False
         self.unknown = {}
         self.preferred = None
         self.static_warnings = set()
@@ -725,7 +774,7 @@ class AutoLogin:
         # A local management address must not suppress Wi-Fi recovery.
         # A non-campus default gateway, however, should be left alone.
         address = path['ip']
-        if not address.startswith('172.'):
+        if not address.startswith(self.wired_prefixes):
             if adapter is not None:
                 gateway = adapter.get('gateway', False)
             else:
@@ -745,7 +794,7 @@ class AutoLogin:
                 manual = any('inet ' + address + '/' in line and 'valid_lft forever' in line
                              and ' dynamic ' not in line for line in out.splitlines())
             if manual:
-                log('警告：%s 使用疑似静态 172 地址，仍须核验校园门户' % path['iface'])
+                log('警告：%s 使用疑似静态有线地址，仍须核验校园门户' % path['iface'])
                 self.static_warnings.add(key)
         candidates.append(path)
 
@@ -827,7 +876,9 @@ class AutoLogin:
             if now - cached[1] < ttl:
                 return cached[0]
         result = None
-        for portal in PORTALS:
+        # Revalidate the other wired portal after backoff before sending credentials.
+        failed = self.failed_portal.get(key)
+        for portal in sorted(PORTALS, key=lambda host: host == failed):
             try:
                 response = http_request('GET', 'http://' + portal + '/', path=path, timeout=4)
             except NetError:
@@ -1025,7 +1076,7 @@ class AutoLogin:
             self.return_started = None
         if now < self.return_check:
             return None
-        if not path['ip'].startswith('172.') or not self.verified_wired(path):
+        if not path['ip'].startswith(self.wired_prefixes) or not self.verified_wired(path):
             self.return_started = None
             self.return_check = time.monotonic() + PROBE_INTERVAL
             return None
@@ -1230,12 +1281,15 @@ class AutoLogin:
             state, context = State.UNKNOWN, None
         now = time.monotonic()
         if state == State.ONLINE:
+            if key in self.pending:
+                self.login_verified = now - self.pending[key] <= VERIFY_DELAYS[-1] + CHECK_INTERVAL
             self.pending.clear()
             self.next_login.pop(key, None)
             self.rejections.pop(key, None)
             self.unknown.pop(key, None)
             self.on_healthy(path, now)
             return state
+        self.login_verified = False
         if key in self.pending:
             elapsed = now - self.pending[key]
             remaining = next((t for t in VERIFY_DELAYS if t > elapsed), None)
@@ -1256,6 +1310,9 @@ class AutoLogin:
             self.set_state('外网探测未确认联网，保留会话 ' + path['iface'])
             return state
         self.unknown.pop(key, None)
+        if now < self.release_deadline:
+            self.next_probe = min(self.release_deadline, now + CHECK_INTERVAL)
+            return State.COOLDOWN
         if now < max(self.next_login.get(key, 0), self.auth_pause):
             return State.COOLDOWN
         if any(k != key and now < started + VERIFY_DELAYS[-1]
@@ -1276,10 +1333,13 @@ class AutoLogin:
                 login_wireless(path, context)
         except (AuthRejected, ssl.SSLCertVerificationError) as exc:
             category = rejection_type(str(exc)) if isinstance(exc, AuthRejected) else 'tls'
+            if isinstance(exc, PortalUnavailable):
+                self.failed_portal[key] = context
+                self.wired_cache.pop(key, None)
             self.auth_error = category
             if category == 'credentials':
                 self.auth_pause = float('inf')
-                log('账号或密码错误，更新凭据后重启')
+                log('账号或密码错误，暂停认证直至更新凭据')
             elif category == 'account':
                 self.auth_pause = time.monotonic() + ACCOUNT_COOLDOWN
                 log('账号状态受限，暂停认证 30 分钟')
@@ -1297,6 +1357,7 @@ class AutoLogin:
     def on_healthy(self, path, now):
         key = path_key(path)
         self.failures.pop(key, None)
+        self.failed_portal.pop(key, None)
         if path['kind'] == 'wireless':
             self.notice_times.pop('wifi', None)
             self.preferred = key
@@ -1310,12 +1371,36 @@ class AutoLogin:
         global USER_ACCOUNT, USER_PASSWORD
         values = store.settings(effective=True)
         credentials = store.load_credentials(effective=True)
-        if credentials != (USER_ACCOUNT, USER_PASSWORD):
+        changed = credentials != (USER_ACCOUNT, USER_PASSWORD)
+        policy = tuple(values[key] for key in (
+            'mode', 'wired_iface', 'wlan_iface', 'ssid', 'wired_prefixes',
+            'auto_connect_wifi', 'prefer_wired', 'force_wifi'))
+        reroute = self.route_policy != policy
+        if changed:
             USER_ACCOUNT, USER_PASSWORD = credentials
             self.auth_pause = 0
             self.auth_error = None
-            self.next_login.clear()
-            self.rejections.clear()
+        if changed or reroute:
+            self.login_verified = False
+            # Forget the old interface, but do not race an accepted login still in flight.
+            if self.pending:
+                self.release_deadline = max(self.pending.values()) + VERIFY_DELAYS[-1]
+            # Old path keys do not identify a new account or a new SSID.
+            for cache in (self.pending, self.next_login, self.rejections, self.failures,
+                          self.wired_retry, self.unknown, self.heartbeat, self.failed_portal):
+                cache.clear()
+            self.current_key = self.preferred = self.return_key = self.return_started = None
+            self.return_check = 0
+            self.last_state = None
+        if reroute:
+            # A previous policy never grants permission to drop the old interface.
+            self.managed_wifi = self.wifi_request = self.address_deadline = None
+            self.next_wifi_attempt = self.dhcp_wait = self.native_wifi_retry = 0
+            self.has_other_gateway = False
+            self.static_warnings.clear()
+            self.route_policy = policy
+            self.wired_prefixes = tuple(values['wired_prefixes'])
+            self.check_resume(startup=True)
         apply_settings(values)
         self.mode = values['mode']
         self.auto_wifi = values['auto_connect_wifi']
@@ -1323,7 +1408,6 @@ class AutoLogin:
         self.adapters_cache = (0.0, None)
         self.wired_cache.clear()
         self.dns_cache.clear()
-        self.current_key = self.preferred = None
         self.next_probe = 0
 
     def run(self, store=None):
@@ -1353,11 +1437,17 @@ class AutoLogin:
                                                  for p in (store.config, store.credentials))
                         if revision != current_revision:
                             self.refresh(store)
-                            reporter.data['mode'] = self.mode
+                            reporter.data.update(mode=self.mode, ready=True, login_verified=self.login_verified)
+                            reporter.publish('starting')
                             revision = current_revision
                             log('已加载配置及凭据')
                     except (ValueError, OSError, TypeError):
-                        reporter.publish('invalid_config', error='config_or_credentials')
+                        revision = None
+                        reporter.data.update(ready=False, login_verified=False)
+                        if reporter.data['state'] != 'invalid_config':
+                            reporter.publish('invalid_config', error='config_or_credentials')
+                        else:
+                            reporter.publish()
                         self.notice('config', '配置或凭据不可用，暂停认证，修正后自动恢复')
                         if once:
                             return 2
@@ -1371,7 +1461,9 @@ class AutoLogin:
                 starting = False
                 path = self.choose_path()
                 if not path:
+                    self.login_verified = False
                     if reporter:
+                        reporter.data['login_verified'] = False
                         reporter.publish('waiting' if reporter.data['state'] != 'waiting' else None)
                     self.current_key = None
                     if once:
@@ -1380,6 +1472,7 @@ class AutoLogin:
                     continue
                 key = path_key(path)
                 if key != self.current_key:
+                    self.login_verified = False
                     self.dns_cache.clear()
                     self.current_key = key
                     self.next_probe = 0.0
@@ -1399,6 +1492,7 @@ class AutoLogin:
                 status = self.probe_and_auth(path)
                 if reporter:
                     error = self.auth_error if status in (State.REJECTED, State.COOLDOWN) else None
+                    reporter.data['login_verified'] = self.login_verified
                     reporter.publish(status.name.lower(), path, error, checked=True,
                                      next_check=time.time()+max(0, self.next_probe-time.monotonic()))
                 if status != State.ONLINE:

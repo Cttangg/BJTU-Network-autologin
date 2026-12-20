@@ -7,7 +7,7 @@ import time
 
 from bjtu_config import VERSION, DEFAULTS, validate, parse_option
 from bjtu_runtime import status
-from bjtu_terminal import ESC, RESET, fit, safe, terminal, wrap
+from bjtu_terminal import ESC, RESET, fit, safe, terminal, wrap, width as cell_width
 
 TABS = ['运行概览', '连接设置', '账号管理', '运行日志', '系统管理']
 STATES = dict(stopped='后台已停止', starting='正在启动', stale='状态超时', waiting='等待网络',
@@ -18,15 +18,15 @@ ERRORS = dict(credentials='账号或密码错误，请在账号管理中修改',
 OPTIONS = [('mode', '连接模式'), ('auto_connect_wifi', '自动连接校园 WiFi'),
            ('prefer_wired', '有线恢复后释放自动连接的 WiFi'), ('probe_interval', '检测间隔（秒）'),
            ('wired_iface', '有线网卡'), ('wlan_iface', '无线网卡'), ('ssid', '校园 WiFi 名称'),
+           ('wired_prefixes', '有线 IPv4 前缀'),
            ('force_wifi', '允许切换其他 WiFi'), ('allow_logout', '冲突时尝试注销本机无线会话')]
 MODES = dict(auto='自动', wired='仅有线', wireless='仅无线')
 ACTIONS = [('toggle','启动 / 停止后台'), ('restart','重启后台'), ('enable','开启登录或开机自启'),
            ('disable','关闭自启'), ('uninstall','卸载，保留配置和凭据'), ('purge','卸载并清除配置、凭据和日志')]
-BODY, DIM, TITLE, GOOD, WARN = 253, 110, 81, 79, 215
-BG, PANEL, SELECT = 234, 236, 24
+BG, PAPER, INK, ACCENT, SELECT, WARN = 17, 253, 235, 24, 25, 125
 
 
-def paint(value, size, fg=BODY, bg=BG, bold=False):
+def paint(value, size, fg=231, bg=BG, bold=False):
     return ESC + ('1;' if bold else '') + '38;5;%d;48;5;%dm' % (fg, bg) + fit(value, size) + RESET
 
 
@@ -42,13 +42,16 @@ def display(key, value):
         return '开启' if value else '关闭'
     if key == 'mode':
         return MODES[value]
+    if key == 'wired_prefixes':
+        return ','.join(value)
     return str(value) or '自动选择'
 
 
 class Manager:
     def __init__(self, store, demo=False):
         self.store, self.demo = store, demo
-        self.page = self.cursor = self.scroll = 0
+        self.page = self.cursor = self.scroll = self.home_cursor = self.button = 0
+        self.mode_cursor = None
         self.buffer, self.edit, self.pending = '', None, None
         self.account = ''
         self.notice, self.until = '', 0
@@ -140,6 +143,7 @@ class Manager:
 
     def confirm(self, action, label):
         self.pending = (action, label)
+        self.button = 1
 
     def edit_option(self):
         key, name = OPTIONS[self.cursor]
@@ -150,11 +154,11 @@ class Manager:
                 return
             self.values[key] = not current
         elif key == 'mode':
-            order = list(MODES)
-            self.values[key] = order[(order.index(current)+1) % len(order)]
+            self.mode_cursor = list(MODES).index(current)
+            self.until = 0
         else:
-            self.edit, self.buffer = key, str(current)
-            self.tell('输入 5 至 3600 之间的整数' if key == 'probe_interval' else '输入新值，按回车完成')
+            self.edit, self.buffer = key, (','.join(current) if isinstance(current,list) else str(current))
+            self.until = 0
         self.dirty = self.values != self.base
 
     def input_key(self, key):
@@ -186,72 +190,130 @@ class Manager:
         elif len(key) == 1 and key.isprintable() and len(self.buffer) < 512:
             self.buffer += key
 
+    def go(self, page):
+        if self.dirty and page != self.page:
+            self.tell('请按 S 保存或 Esc 撤销更改')
+            return
+        if self.page == 0:
+            self.home_cursor = self.cursor
+        self.page = page
+        self.cursor = self.home_cursor if page == 0 else 0
+        self.button = self.scroll = 0
+        self.until = 0
+
+    def save(self):
+        if not self.dirty:
+            self.tell('当前设置没有变化')
+            return
+        if not self.demo:
+            self.store.save_settings(self.values, expected=self.base)
+        self.base, self.dirty = self.values.copy(), False
+        self.refresh()
+        self.button = 0
+        self.tell('连接设置已保存')
+
+    def buttons(self):
+        if self.pending:
+            return ['确认', '取消']
+        if self.edit or self.mode_cursor is not None:
+            return ['确定', '取消']
+        if self.page == 1:
+            return ['修改', '保存', '返回']
+        if self.page == 3:
+            return ['返回']
+        if self.page == 2:
+            return ['返回'] if self.demo else ['修改', '返回']
+        return ['确定', '退出' if self.page == 0 else '返回']
+
+    def home(self):
+        return [('连接设置', MODES.get(self.data.get('mode'), MODES[self.base['mode']])),
+                ('账号管理', '修改凭据' if not self.demo else '模拟账号'),
+                ('运行日志', 'L'), ('系统管理', '自启 / 卸载'),
+                ('重新检测', 'R'), ('停止后台' if self.data['running'] else '启动后台', 'P')]
+
     def key(self, key):
         if key == 'interrupt':
             self.done = True
             return
-        if self.edit:
-            self.input_key(key)
+        if key in ('tab', 'backtab', 'left', 'right'):
+            step = -1 if key in ('backtab','left') else 1
+            self.button = (self.button+step) % len(self.buttons())
+            return
+        if self.pending:
+            if key.lower() in ('y','n','esc','enter',' '):
+                action, _ = self.pending
+                yes = key.lower() == 'y' or (key in ('enter',' ') and self.button == 0)
+                self.pending, self.button = None, 0
+                if yes:
+                    self.perform(action)
+            return
+        if self.edit or self.mode_cursor is not None:
+            if key == 'enter' and self.button == 1:
+                key = 'esc'
+            if self.edit:
+                self.input_key(key)
+            elif key == 'esc':
+                self.mode_cursor = None
+            elif key in ('up','down'):
+                self.mode_cursor = (self.mode_cursor + (1 if key=='down' else -1)) % len(MODES)
+            elif key in ('enter',' '):
+                self.values['mode'] = list(MODES)[self.mode_cursor]
+                self.mode_cursor = None
+                self.dirty = self.values != self.base
+            self.button = 0
             return
         key = key.lower()
-        if self.pending:
-            action, _ = self.pending
-            self.pending = None
-            if key == 'y':
-                self.perform(action)
-            return
+        if key in ('enter',' '):
+            button = self.buttons()[self.button]
+            self.button = 0
+            key = {'返回':'esc','退出':'q','保存':'s'}.get(button, key)
         if key in ('q','0'):
             if self.dirty:
                 self.confirm('quit', '放弃未保存的设置并退出？')
             else:
                 self.done = True
-        elif key == 'esc' and self.dirty:
-            self.perform('discard')
-        elif key in ('left','right','tab','backtab','esc','l','1','2','3','4','5'):
-            dest = (self.page + (-1 if key in ('left','backtab') else 1)) % len(TABS)
-            if key.isdigit():
-                dest = int(key)-1
-            elif key in ('esc','l'):
-                dest = 0 if key == 'esc' else 3
-            if self.dirty and dest != self.page:
-                self.tell('先按 S 保存或 Esc 撤销更改')
+        elif key == 'esc':
+            if self.dirty:
+                self.perform('discard')
+                self.button = 0
+            elif self.page:
+                self.go(0)
             else:
-                self.page, self.cursor, self.scroll = dest, 0, 0
+                self.done = True
+        elif key in ('l','1','2','3','4','5'):
+            self.go(3 if key == 'l' else int(key)-1)
         elif key in ('up','down','pgup','pgdn','home','end'):
+            self.button = 0
             step = -1 if key in ('up','pgup') else 1
             if self.page == 3:
                 self.scroll = max(0, self.scroll-step*(8 if key.startswith('pg') else 1))
                 if key in ('home','end'):
                     self.scroll = len(self.wrapped) if key == 'home' else 0
-            elif self.page in (1,4):
-                count = len(OPTIONS if self.page == 1 else ACTIONS)
+            elif self.page != 2:
+                count = len({0:self.home(), 1:OPTIONS, 4:ACTIONS}[self.page])
                 self.cursor = (self.cursor+step) % count
                 if key in ('home','end'):
                     self.cursor = 0 if key == 'home' else count-1
-        elif self.page == 1 and key == 's' and self.dirty:
-            if not self.demo:
-                if self.store.settings() != self.base:
-                    raise ValueError('配置已在其他终端变更，请按 Esc 撤销并刷新')
-                self.store.save_settings(self.values)
-            self.base, self.dirty = self.values.copy(), False
-            self.refresh()
-            self.tell('连接设置已保存')
+        elif self.page == 1 and key == 's':
+            self.save()
         elif key in ('enter',' '):
-            if self.page == 1:
+            if self.page == 0:
+                if self.cursor < 4:
+                    self.go(self.cursor+1)
+                else:
+                    self.key('r' if self.cursor == 4 else 'p')
+            elif self.page == 1:
                 if self.config_error:
                     raise ValueError('请先修正 config.json 格式')
                 self.edit_option()
             elif self.page == 2:
-                if self.demo:
-                    self.tell('预览不接受真实凭据')
-                else:
-                    self.edit, self.buffer = 'account', ''
+                self.edit, self.buffer, self.until = 'account', '', 0
             elif self.page == 4:
                 action, name = ACTIONS[self.cursor]
                 if action == 'toggle':
                     action = 'stop' if self.data['running'] else 'start'
                     name = '停止后台' if self.data['running'] else '启动后台'
-                self.confirm(action, name + '？')
+                self.confirm(action, name+'？')
         elif self.page == 0 and key == 'r':
             if self.data['running']:
                 self.perform('check')
@@ -262,140 +324,159 @@ class Manager:
             self.confirm('stop' if running else 'start', '停止自动登录？' if running else '启动自动登录？')
 
     def render(self, width, height):
-        w = min(114, width-1)
+        w = width-1
         if w < 44 or height < 15:
-            return [paint('请放大窗口至 45 × 15 以上，Q 退出', max(1,w), WARN)]
+            return [paint('请放大窗口至 45 × 15 以上，Q 退出', max(1,w), 231, BG)]
         data = self.data
-        live = data['running']
-        title = ' BJTU   校园网自动登录   v' + VERSION
-        tag = '模拟预览' if self.demo else '后台运行中' if live else '后台已停'
-        rows = [paint(title, w-12, TITLE, BG, True) + paint(' '+tag, 12, BG, WARN if self.demo else GOOD if live else DIM)]
-        tabs = []
-        for i, name in enumerate(TABS):
-            selected = i == self.page
-            size = w//5 + int(i < w%5)
-            label = (' %d ' % (i+1) if size >= 12 else '') + name
-            tabs.append(paint(label, size, BG if selected else DIM, TITLE if selected else PANEL, selected))
-        rows += [''.join(tabs), paint('',w)]
-        limit = min(height, 42)-4
-
-        def line(text='', color=BODY, bg=BG):
-            rows.append(paint('  '+text, w, color, bg))
-
-        def loglines(offset):
-            n = max(0, limit-len(rows))
-            if not self.logs:
-                line('暂无日志', DIM)
-            else:
-                signature = (self.log_id, w)
-                if self.wrap_id != signature:
-                    lines = [part for entry in self.logs for part in wrap(entry, w-2)]
-                    if self.scroll and self.wrapped and self.wrap_id and self.wrap_id[1] == w:
-                        self.scroll += max(0, len(lines)-len(self.wrapped))
-                    self.wrapped, self.wrap_id = lines, signature
-                skip = min(max(0,len(self.wrapped)-n), self.scroll if offset else 0)
-                if self.page == 3:
-                    self.scroll = skip
-                end = len(self.wrapped)-skip
-                for entry in self.wrapped[max(0,end-n):end]:
-                    line(entry, WARN if any(s in entry for s in ('错误','异常','失败')) else BODY)
-
-        tip = ''
-        hints = 'Tab 切页   Q 退出'
+        modal = self.pending or self.edit or self.mode_cursor is not None
+        title = TABS[self.page]
         if self.page == 0:
-            network = {'wired':'有线校园网','wireless':'无线校园网'}.get(data.get('network'), '')
-            state = STATES.get(data['state'], '未知')
-            stamp = data.get('last_check')
-            interval = self.base['probe_interval']
-            next_check = '--'
-            due = data.get('next_check')
-            if self.demo and stamp:
-                due = stamp + interval
-            if isinstance(due, (float, int)) and 0 < due < 10**11:
-                next_check = '约 %d 秒' % max(0, int(due-time.time()))
-            line('●  ' + state + ('    /    ' + network if network else ''), GOOD if data['state']=='online' else WARN, PANEL)
-            left = ['网卡    '+(data.get('interface') or '--'), 'IPv4    '+(data.get('ip') or '--'),
-                    '模式    '+MODES.get(data.get('mode'), MODES[self.base['mode']])]
-            right = ['进程      '+str(data.get('pid','--')), '上次检查  '+clock(stamp), '下次检查  '+next_check]
-            for lval, rval in zip(left, right):
-                rows.append(paint('  '+lval,w//2,BODY,PANEL) + paint(' '+rval,w-w//2,DIM,PANEL))
-            tip = ERRORS.get(data.get('last_error'), '')
-            if self.config_error:
-                tip = '请检查 config.json，当前设置无法读取'
-            elif not live and not self.demo:
-                tip = '本目录后台未运行。首次使用请先运行安装脚本。'
-            line()
-            line('最近活动    /    '+clock(time.time()), TITLE)
-            loglines(0)
-            hints = 'R 检测   P 启停   L 日志   Tab 切页   Q 退出'
-        elif self.page in (1,4):
-            config = self.page == 1
-            choices = OPTIONS if config else ACTIONS
-            line(('连接策略   '+('有未保存的更改' if self.dirty else '')) if config else '后台服务与安装', TITLE)
-            space = max(1,limit-len(rows))
-            start = max(0, self.cursor-space+1)
-            for i in range(start, min(len(choices),start+space)):
-                key, label = choices[i]
-                active = self.cursor == i
-                if key == 'toggle':
-                    label = '停止后台' if live else '启动后台'
-                color = WARN if key in ('uninstall','purge') else BODY
-                bg = SELECT if active else BG
-                name = ('  > ' if active else '    ')+label
-                if config:
-                    split = min(43,w-15)
-                    value = self.values[key]
-                    mark = '*' if not self.demo and 'BJTU_'+key.upper() in os.environ else ''
-                    rows.append(paint(name,split,BODY,bg)+paint(' '+display(key,value)+mark,w-split,
-                                                               GOOD if value is True else TITLE,bg))
-                else:
-                    rows.append(paint(name,w,color,bg))
-            if config:
-                tip = '上下选择，回车修改。* 表示本终端有环境变量覆盖。'
-                if self.config_error:
-                    tip = '配置读取失败，请检查 config.json'
-                hints = '↑↓ 选择   Enter 修改   S 保存   Esc 撤销   Q 退出'
-            else:
-                tip = '仅管理当前安装。操作前需确认。'
-                hints = '↑↓ 选择   Enter 执行   Tab 切页   Q 退出'
-        elif self.page == 2:
-            line('校园网凭据', TITLE)
-            line()
-            if self.demo:
-                line('示例账号    23****18')
-                line('预览模式不读取或写入凭据。', WARN)
-            else:
-                line('凭据文件    '+('已设置' if self.store.credentials.is_file() else '尚未设置'))
-                line('保护方式    '+('当前 Windows 用户 DPAPI' if os.name=='nt' else 'Linux 文件权限 600'))
-                line()
-                line('按 Enter 输入新账号和密码。', TITLE)
-                line('保存后后台会重新加载，不会主动注销。', DIM)
-            hints = 'Enter 修改凭据   Tab 切页   Q 退出' if not self.demo else hints
-        else:
-            line('运行日志   /   '+('浏览历史' if self.scroll else '跟随最新')+'   '+clock(time.time()), TITLE)
-            loglines(self.scroll)
-            hints = '↑↓ 滚动   PgUp/PgDn 翻页   End 跟随   Q 退出'
-        rows = rows[:limit]
-        rows.extend([paint('',w)]*(limit-len(rows)))
-        if time.monotonic() < self.until:
-            tip = self.notice
-        if w < 55:
-            hints = {0:'R 检测  P 启停  L 日志  Tab 切页  Q 退出',
-                     1:'↑↓ 选择  Enter 改  S 保存  Esc 撤销  Q 退',
-                     3:'↑↓ 滚动  End 跟随  Tab 切页  Q 退出'}.get(self.page, hints)
+            title = 'BJTU 校园网管理'
+        elif self.page == 1 and self.dirty:
+            title += '  *'
+        box = min(w-2, 94 if self.page == 3 else 66)
+        inner = box-4
+        available = min(height-9, 23 if self.page == 3 else 13)
+        lines = []
+        tip = '↑↓ 选择   Enter 确定   Tab 切换按钮   Esc 返回'
+        msg = ''
+        def add(label='', fg=INK, active=False):
+            lines.append(paint((' > ' if active else '   ')+label, inner,
+                               231 if active else fg, SELECT if active else PAPER))
+        def paragraph(value):
+            for part in wrap(value, inner-4):
+                add(part)
+        def choices(items, selected):
+            room = max(1, available-len(lines))
+            first = max(0, selected-room+1)
+            for idx in range(first, min(len(items),first+room)):
+                add(items[idx], INK, idx==selected)
+
         if self.pending:
-            tip = self.pending[1]
-            hints = 'Y 确认    其他键取消'
-        if self.edit:
-            label = dict(OPTIONS, account='学号 / 工号', password='密码')[self.edit]
+            tip = 'Tab 切换按钮   Enter 确定   Esc 取消'
+            title = '请确认操作'
+            add()
+            paragraph(self.pending[1])
+            add('Y 确认，N 或 Esc 取消', ACCENT)
+            add()
+        elif self.mode_cursor is not None:
+            title = '选择连接模式'
+            add('当前方式  '+MODES[self.values['mode']], ACCENT)
+            choices([('(*) ' if key==self.values['mode'] else '( ) ')+value
+                     for key,value in MODES.items()],self.mode_cursor)
+            msg = '选择后按确定，再按 S 保存。'
+        elif self.edit:
+            title = dict(OPTIONS, account='新账号', password='新密码')[self.edit]
+            label = {'account':'输入学号或工号', 'password':'输入密码，按确定保存凭据',
+                     'wired_prefixes':'例如 172.,10.20.  多项用英文逗号分隔',
+                     'ssid':'校园 WiFi 名称，最多 32 字节', 'probe_interval':'请输入 5 至 3600 之间的整数'}
+            paragraph(label.get(self.edit, '输入网卡名称，留空自动选择'))
+            add()
             content = '*'*len(self.buffer) if self.edit in ('account','password') else self.buffer
-            suffix = '（留空自动）' if self.edit.endswith('_iface') else ''
-            line(label+suffix+'  >  '+fit(content,w-27,tail=True).rstrip()+'_', TITLE, PANEL)
-            hints = 'Enter 确认   Ctrl+U 清空   Esc 取消'
+            add(fit(content,inner-6,tail=True).rstrip()+'_',active=True)
+            add()
+            tip = 'Enter 确定   Ctrl+U 清空   Esc 取消'
+        elif self.page == 0:
+            state = STATES.get(data['state'],'未知')
+            net = {'wired':'有线校园网','wireless':'无线校园网'}.get(data.get('network'),'')
+            add('  '.join(filter(None,[state, net, data.get('interface')])),ACCENT)
+            if available >= 8:
+                add('IPv4  '+(data.get('ip') or '--')+'   检测  '+clock(data.get('last_check')), ACCENT)
+            if available >= 10:
+                add()
+            choices([fit(k, min(26,inner-18))+v for k,v in self.home()], self.cursor)
+            msg = ERRORS.get(data.get('last_error'), '')
+            if not msg and data.get('running'):
+                due = data.get('next_check')
+                if self.demo:
+                    due = data['last_check']+self.base['probe_interval']
+                msg = 'PID %s' % data.get('pid','--')
+                if due and 0 < due < 10**11:
+                    msg += '   下次检测约 %d 秒' % max(0,int(due-time.time()))
+            if not data['running'] and not self.demo:
+                msg = '当前目录未运行后台，请先确认已安装。'
+        elif self.page == 1:
+            items = []
+            for key,label in OPTIONS:
+                val = self.values[key]
+                mark = '*' if not self.demo and 'BJTU_'+key.upper() in os.environ else ''
+                if isinstance(val,bool):
+                    items.append(('[*] ' if val else '[ ] ')+label+mark)
+                else:
+                    items.append(fit(label,min(inner-18,30))+display(key,val)+mark)
+            choices(items,self.cursor)
+            msg = '有未保存的更改' if self.dirty else '[*] 已选中，名称末尾的 * 表示环境变量优先'
+            tip = '↑↓ 选择   Enter 修改   S 保存   Esc 撤销或返回'
+        elif self.page == 2:
+            if self.demo:
+                add('模拟账号   23****18')
+                paragraph('预览不读取、不保存凭据。')
+            else:
+                add('凭据文件   '+('已设置' if self.store.credentials.is_file() else '未设置'), ACCENT)
+                paragraph('保护方式   '+('Windows 用户 DPAPI' if os.name=='nt' else 'Linux 权限 600'))
+                add()
+                paragraph('修改后后台自动加载，保留当前联网会话。')
+        elif self.page == 3:
+            signature = (self.log_id,inner)
+            if self.wrap_id != signature:
+                entries = [part for entry in self.logs for part in wrap(entry,inner-4)]
+                if self.scroll and self.wrap_id and self.wrap_id[1]==inner:
+                    self.scroll += max(0,len(entries)-len(self.wrapped))
+                self.wrapped,self.wrap_id = entries,signature
+            self.scroll = min(self.scroll,max(0,len(self.wrapped)-available))
+            end = len(self.wrapped)-self.scroll
+            for entry in self.wrapped[max(0,end-available):end] or ['暂无日志']:
+                add(entry, WARN if any(s in entry for s in ('错误','失败','异常')) else INK)
+            while len(lines)<available:
+                add()
+            msg = '浏览历史' if self.scroll else '跟随最新   '+clock(time.time())
+            tip = '↑↓ 滚动   PgUp/PgDn 翻页   End 跟随   Esc 返回'
         else:
-            line('模拟数据，不影响本机' if self.demo else str(self.store.home),DIM)
-        line(tip, WARN if self.pending or self.config_error else TITLE)
-        line(hints, BODY, PANEL)
+            labels = [name for _,name in ACTIONS]
+            labels[0] = '停止后台' if data['running'] else '启动后台'
+            choices(labels,self.cursor)
+            msg = '仅管理当前安装。操作前需要确认。'
+        if self.config_error and not modal:
+            msg = '配置读取失败，请检查 config.json'
+        if not self.pending and time.monotonic()<self.until:
+            msg = self.notice
+        left = (w-box-2)//2
+        empty = paint('',w,INK,BG)
+        heading = '模拟预览' if self.demo else ('后台运行中' if data['running'] else '后台已停')
+        rows = [paint(' BJTU   v'+VERSION, w-12, 231, BG, True)+paint(' '+heading,12,INK,222 if self.demo else 153)]
+        def panel(body):
+            rows.append(paint('',left,INK,BG)+body+paint('',2,232,232)+paint('',w-left-box-2,INK,BG))
+        def side(body):
+            panel(paint('│ ',2,ACCENT,PAPER)+body+paint(' │',2,ACCENT,PAPER))
+        top = '╭─ '+title+' '
+        room = height-3
+        padding = min(2,max(0,(room-len(lines)-5)//2))
+        used = len(lines)+5+padding*2
+        rows.extend([empty]*max(0,(room-used)//2))
+        panel(paint(top+'─'*(box-1-sum(map(cell_width,top)))+'╮',box,ACCENT,PAPER,True))
+        blank = paint('',inner,INK,PAPER)
+        for _ in range(padding):
+            side(blank)
+        for body in lines:
+            side(body)
+        for _ in range(padding):
+            side(blank)
+        side(paint(' '+msg,inner,WARN if self.pending or self.config_error else ACCENT,PAPER))
+        side(paint('─'*inner,inner,247,PAPER))
+        labels = self.buttons()
+        margin = (inner-12*len(labels))//2
+        buttons = paint('',margin,INK,PAPER)
+        for i,name in enumerate(labels):
+            buttons += paint('  ',2,INK,PAPER)
+            buttons += paint('< '+name+' >',8,231 if i==self.button else INK,
+                             125 if i==self.button else PAPER, i==self.button)
+            buttons += paint('',2,INK,PAPER)
+        side(buttons+paint('',inner-margin-12*len(labels),INK,PAPER))
+        panel(paint('╰'+'─'*(box-2)+'╯',box,ACCENT,PAPER))
+        rows.extend([empty]*max(0,height-2-len(rows)))
+        if w < 56:
+            tip = '↑↓ 选择   Enter 确定   Esc 返回' if not self.edit else 'Enter 确定   Ctrl+U 清空   Esc 取消'
+        rows.append(paint(' '+tip+('' if modal else '   Q 退出'),w,153,BG))
         return rows
 
 
@@ -425,9 +506,9 @@ def menu(store, demo=False):
                 if key in ('q', 'Q', 'interrupt'):
                     break
                 continue
-            confirming = app.pending and key.lower() == 'y'
+            confirming = app.pending and (key.lower() == 'y' or (key in ('enter',' ') and app.button == 0))
             if confirming:
-                sys.stdout.write(ESC+'%d;1H' % (len(rows)-1)+paint('  正在处理…', min(114, size.columns-1), TITLE))
+                sys.stdout.write(ESC+'%d;1H' % (len(rows)-1)+paint('  正在处理…', min(114, size.columns-1), 231))
                 sys.stdout.flush()
             try:
                 app.key(key)

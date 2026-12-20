@@ -35,6 +35,33 @@ class TuiTests(unittest.TestCase):
             check.assert_not_called()
         self.assertEqual(list(self.store.home.iterdir()), [])
 
+    def test_dialog_navigation_and_safe_cancel(self):
+        self.keys('enter','enter')
+        self.assertIn('选择连接模式', self.screen())
+        self.keys('down','tab','enter')
+        self.assertEqual(self.ui.values['mode'],'auto')
+        self.keys('enter','down','enter','tab','enter')
+        self.assertEqual(self.ui.base['mode'],'wired')
+        self.keys('esc','p','enter')
+        self.assertTrue(self.ui.data['running'])
+        self.keys('p','left','enter')
+        self.assertFalse(self.ui.data['running'])
+
+    def test_checkbox_markers(self):
+        self.ui = Manager(self.store)
+        self.keys('2', 'down')
+        for w, h in [(80, 24), (48, 16)]:
+            self.assertIn('[*] 自动连接校园 WiFi', self.screen(w, h))
+            self.assertNotIn('[x]', self.screen(w, h))
+        self.keys('enter')
+        self.assertIn('[ ] 自动连接校园 WiFi', self.screen())
+        self.keys('enter')
+        self.assertIn('[*] 自动连接校园 WiFi', self.screen())
+
+    def test_prefix_editor(self):
+        self.keys('2','end','up','up','enter','clear',*'172.,10.20.','enter','s')
+        self.assertEqual(self.ui.base['wired_prefixes'],['172.','10.20.'])
+
     def test_layout(self):
         for w,h in [(45,15), (50,17), (80,24), (140,49)]:
             for i in range(len(TABS)):
@@ -49,10 +76,10 @@ class TuiTests(unittest.TestCase):
         self.assertNotIn('\x1b',safe('line\x1b[2J'))
 
     def test_change_mode_and_interval(self):
-        self.keys('tab','enter','enter','down','down','down','enter','clear','3','0','enter','s','1')
+        self.keys('enter','enter','up','enter','down','down','down','enter','clear','3','0','enter','s','1')
         self.assertEqual(self.ui.base['probe_interval'],30)
         self.assertIn('无线校园网',self.screen())
-        self.keys('l','backtab')
+        self.keys('l','esc','3')
         self.assertEqual(self.ui.page,2)
 
     def test_unsaved_and_risky_settings(self):
@@ -91,7 +118,7 @@ class TuiTests(unittest.TestCase):
 
     def test_real_settings_reject_conflicting_edits(self):
         self.ui = Manager(self.store)
-        self.keys('2','enter')
+        self.keys('2','enter','down','enter')
         self.store.save_settings({'probe_interval': 120})
         with self.assertRaises(ValueError):
             self.keys('s')

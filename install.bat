@@ -1,6 +1,8 @@
 @echo off
 setlocal
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0windows\install.ps1"
+set "repair="
+if /i "%~1"=="--repair" set "repair=-Repair"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0windows\install.ps1" %repair%
 set "rc=%ERRORLEVEL%"
-pause
+if "%~1"=="" pause
 exit /b %rc%

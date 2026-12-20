@@ -67,6 +67,42 @@ class NetworkTests(unittest.TestCase):
         m.http_request.return_value = self.response(302, location='https://www.baidu.com/')
         self.assertEqual(self.app.probe_and_auth(self.wifi), m.State.ONLINE)
 
+    def test_html_redirect_variants_remain_bound_to_client(self):
+        url = self.wlan_redirect.headers['Location']
+        for frame in ["""<meta http-equiv="refresh" content="0; URL={}">""",
+                      """<META content='2; url={}' HTTP-EQUIV='REFRESH'>""",
+                      """<script>window.location.replace("{}")</script>"""]:
+            def parse(target):
+                return m.captive_context(self.response(200,frame.format(target)), self.wifi['ip'])
+            self.assertEqual(parse(url.replace('&','&amp;'))['context']['ip'], self.wifi['ip'])
+            self.assertFalse(parse(url.replace('login.bjtu.edu.cn','example.org'))['captive'])
+            with self.assertRaises(m.NetError):
+                parse(url.replace('10.1.1.2','10.1.1.3'))
+
+    def test_wireless_5xx_uses_backup_once(self):
+        ctx = m.captive_context(self.wlan_redirect,self.wifi['ip'])['context']
+        m.http_request.side_effect = [self.response(502), self.response(200, '{"result":1}')]
+        self.assertTrue(m.login_wireless(self.wifi, ctx))
+        self.assertEqual([m.urlsplit(call[0][1]).hostname for call in m.http_request.call_args_list],
+                         list(m.PORTALS))
+        m.http_request.reset_mock()
+        m.http_request.side_effect = [self.response(403)]
+        with self.assertRaises(m.AuthRejected):
+            m.login_wireless(self.wifi, ctx)
+        self.assertEqual(m.http_request.call_count,1)
+
+    def test_wired_5xx_rechecks_backup_without_immediate_resubmit(self):
+        m.http_request.side_effect = [self.portal, self.response(503), self.portal]
+        self.assertEqual(self.app.probe_and_auth(self.path), m.State.REJECTED)
+        self.assertEqual(m.http_request.call_count, 2)
+        self.assertEqual(self.app.wired_portal(self.path), (m.PORTALS[1],False))
+
+    def test_explicit_credential_variants_only(self):
+        for msg in ('用户不存在', '密码不正确。', '帐号或密码有误，请重试', 'Invalid username or password'):
+            self.assertEqual(m.rejection_type(msg), 'credentials')
+        for msg in ('密码验证服务暂不可用', '密码错误次数过多，已锁定', '账号状态异常'):
+            self.assertNotEqual(m.rejection_type(msg), 'credentials')
+
     def test_wrong_ip(self):
         m.http_request.return_value = self.response(302, location='https://login.bjtu.edu.cn/?userip=10.0.0.9')
         self.assertEqual(self.app.probe_and_auth(self.wifi), m.State.UNKNOWN)
@@ -130,7 +166,9 @@ class NetworkTests(unittest.TestCase):
                 clock.return_value = t
                 self.assertEqual(self.app.probe_and_auth(self.path), m.State.PENDING)
             clock.return_value = 120
+            self.assertFalse(self.app.login_verified)
             self.assertEqual(self.app.probe_and_auth(self.path), m.State.ONLINE)
+            self.assertTrue(self.app.login_verified)
         self.assertFalse(self.app.wired_retry)
         self.assertFalse(self.app.failures)
         self.assertEqual(m.http_request.call_count, 6)

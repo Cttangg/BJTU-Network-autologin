@@ -21,6 +21,11 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+if (( $# > 1 )) || [[ $# == 1 && $1 != --repair ]]; then
+    echo '用法 sudo bash install.sh [--repair]' >&2
+    exit 2
+fi
+echo '[1/5] 检查系统和运行依赖'
 runtime=(autologin_v4.py bjtu_config.py bjtu_runtime.py bjtu.py bjtu_tui.py bjtu_terminal.py bjtu-intermediate.pem uninstall.sh)
 for file in "${runtime[@]}"; do
     if [[ ! -f "$SOURCE_DIR/$file" ]]; then
@@ -100,6 +105,10 @@ if compgen -G '/sys/class/net/*/wireless' >/dev/null || compgen -G '/sys/class/n
         fi
         if has_cmd wpa_cli; then
             configure_wpa=1
+            if ! has_cmd dhcpcd && ! has_cmd dhclient && ! has_cmd udhcpc &&
+               ! systemctl is-active --quiet systemd-networkd; then
+                echo "[!] 未检测到常见 DHCP 客户端，请确认无线接口可自动获取 IPv4 地址" >&2
+            fi
         else
             echo "[!] 找不到 wpa_cli，跳过无线配置" >&2
         fi
@@ -108,25 +117,140 @@ if compgen -G '/sys/class/net/*/wireless' >/dev/null || compgen -G '/sys/class/n
     fi
 fi
 
-umask 077
 # Never run a root service directly from a writable checkout.
-install -d -o root -g root -m 700 "$APP_DIR"
-if [ "$SOURCE_DIR" != "$APP_DIR" ]; then
-    for file in "${runtime[@]}"; do
-        install -o root -g root -m 600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
-    done
+if [[ -L "$APP_DIR" || -L "$SERVICE_FILE" || -L "$APP_DIR/logs" ]] ||
+   { [[ -e "$SERVICE_FILE" ]] && ! grep -Fq " \"$SCRIPT\"" "$SERVICE_FILE"; }; then
+    echo '[X] 安装路径或服务不属于当前程序' >&2
+    exit 1
 fi
-"$PYTHON_BIN" -I -B "$APP_DIR/bjtu.py" init
-unset BJTU_USER_ACCOUNT BJTU_USER_PASSWORD
+if [[ -e "$APP_DIR" && $(stat -c %u "$APP_DIR") != 0 ]]; then
+    echo '[X] 安装目录必须属于 root' >&2
+    exit 1
+fi
+if has_cmd flock; then
+    exec 9>/run/bjtu-autologin.install.lock
+    flock -n 9 || { echo '[X] 已有安装程序正在运行' >&2; exit 1; }
+fi
+echo '[2/5] 检测网卡'
+"$PYTHON_BIN" -I -B "$SOURCE_DIR/bjtu.py" devices
 mkdir -p /usr/local/bin
-cat > "$CLI" <<'SCRIPT'
+umask 077
+install -d -o root -g root -m 700 "$APP_DIR"
+targets=("$SERVICE_FILE" "$CLI" "$APP_DIR"/{credentials.json,config.json,status.json,.config.lock,.recheck})
+for file in "${runtime[@]}"; do targets+=("$APP_DIR/$file"); done
+for path in "${targets[@]}"; do
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+        echo "[X] 安装路径异常 $path" >&2
+        exit 1
+    fi
+done
+active=0
+fresh=1
+if [[ -f "$SERVICE_FILE" ]]; then
+    fresh=0
+    if [[ -t 0 && $# == 0 && -f "$APP_DIR/bjtu.py" ]]; then
+        rc=0
+        "$PYTHON_BIN" -I -B "$APP_DIR/bjtu.py" maintenance || rc=$?
+        if (( rc != 10 )); then exit "$rc"; fi
+    fi
+    if systemctl is-active --quiet "$SERVICE_NAME"; then active=1; fi
+elif systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
+    echo '[X] 存在其他来源的同名服务' >&2
+    exit 1
+fi
+
+echo '[3/5] 检查配置和凭据'
+backup=$(mktemp -d /opt/.bjtu-install.XXXXXXXX)
+changed=0
+finish_install() {
+    local rc=$? failed=0 i path
+    trap - EXIT INT TERM
+    set +e
+    if (( changed )); then
+        echo '[!] 安装未完成，正在恢复原文件及服务' >&2
+        if (( fresh )); then
+            systemctl disable --now "$SERVICE_NAME" 2>/dev/null
+        else
+            systemctl stop "$SERVICE_NAME" || failed=1
+        fi
+        for i in "${!targets[@]}"; do
+            path=${targets[i]}
+            if [[ -f "$backup/$i" ]]; then
+                cp -p -- "$backup/$i" "$path" || failed=1
+            else
+                rm -f -- "$path" || failed=1
+            fi
+        done
+        systemctl daemon-reload || failed=1
+        if (( active )); then systemctl start "$SERVICE_NAME" || failed=1; fi
+    fi
+    if (( failed )); then
+        echo "[X] 恢复不完整，已保留备份 $backup" >&2
+        exit 1
+    fi
+    for i in "${!targets[@]}"; do rm -f -- "$backup/$i"; done
+    rm -f -- "$backup"/{config.json,credentials.json,.config.lock}
+    rmdir "$backup/logs" 2>/dev/null
+    rmdir "$backup"
+    exit "$rc"
+}
+trap finish_install EXIT
+trap 'exit 130' INT TERM
+for file in config.json credentials.json; do
+    if [[ -f "$APP_DIR/$file" ]]; then cp -p "$APP_DIR/$file" "$backup/"; fi
+done
+"$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from bjtu import Store, initialize; initialize(Store(sys.argv[2]))' "$SOURCE_DIR" "$backup"
+unset BJTU_USER_ACCOUNT BJTU_USER_PASSWORD
+for i in "${!targets[@]}"; do
+    if [[ -f "${targets[i]}" ]]; then cp -p -- "${targets[i]}" "$backup/$i"; fi
+done
+
+echo '[4/5] 部署并启动服务'
+changed=1
+if (( active )); then systemctl stop "$SERVICE_NAME"; fi
+for file in "${runtime[@]}"; do
+    install -o root -g root -m 600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
+done
+for file in config.json credentials.json; do
+    if [[ ! -f "$APP_DIR/$file" ]]; then install -m 600 "$backup/$file" "$APP_DIR/$file"; fi
+done
+cat > "$CLI" <<SCRIPT
 #!/bin/sh
 # BJTU campus manager
-exec /usr/bin/python3 -I -B /opt/bjtu-autologin/bjtu.py "$@"
+exec "$PYTHON_BIN" -I -B /opt/bjtu-autologin/bjtu.py "\$@"
 SCRIPT
 chmod 755 "$CLI"
-SSID=$("$PYTHON_BIN" -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["ssid"])' "$APP_DIR/config.json")
-if [[ ! "$SSID" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
+cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=BJTU campus network auto login (V4.3)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+ExecStart=${PYTHON_BIN} -I -B "${SCRIPT}"
+UMask=0077
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+if (( fresh )); then systemctl enable "$SERVICE_NAME"; fi
+systemctl restart "$SERVICE_NAME"
+echo '[5/5] 确认后台和网络状态'
+"$CLI" verify
+systemctl is-active --quiet "$SERVICE_NAME"
+changed=0
+
+SSID=$("$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from bjtu_config import Store; v=Store().settings(); print(v["ssid"] if v["mode"]!="wired" and v["auto_connect_wifi"] else "")' "$APP_DIR")
+if [[ -z "$SSID" ]]; then
+    configure_nm=0
+    configure_wpa=0
+elif [[ ! "$SSID" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
     echo "[!] 自定义 SSID 请自行配置无线连接，保留现有网络"
     configure_nm=0
     configure_wpa=0
@@ -150,69 +274,45 @@ configure_nm_wifi() {
 if (( configure_nm )); then
     configure_nm_wifi || echo "[!] 无法添加 NetworkManager 无线配置，请检查 nmcli" >&2
 fi
-if (( configure_wpa )); then
-    if [ ! -f "$WPA_CONF" ]; then
-        mkdir -p /etc/wpa_supplicant
-        cat > "$WPA_CONF" <<EOF
+configure_wpa_wifi() (
+    set -e
+    if [[ -L "$WPA_CONF" ]]; then exit 1; fi
+    if [[ -f "$WPA_CONF" ]] && grep -Fq "ssid=\"$SSID\"" "$WPA_CONF"; then
+        echo "[OK] 已有 $SSID 配置，保持不变"
+        exit 0
+    fi
+    mkdir -p /etc/wpa_supplicant
+    tmp=$(mktemp "$WPA_CONF.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    if [[ -f "$WPA_CONF" ]]; then
+        cat "$WPA_CONF" > "$tmp"
+    else
+        cat > "$tmp" <<EOF
 ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev
 update_config=1
 country=CN
 EOF
-    else
-        cp -a "$WPA_CONF" "${WPA_CONF}.bak.$(date +%s)"
     fi
-    if ! grep -q '^country=' "$WPA_CONF"; then
-        sed -i '1i country=CN' "$WPA_CONF"
-    fi
-    if ! grep -Fq "ssid=\"${SSID}\"" "$WPA_CONF"; then
-        cat >> "$WPA_CONF" <<EOF
+    cat >> "$tmp" <<EOF
 
 network={
-    ssid="${SSID}"
+    ssid="$SSID"
     key_mgmt=NONE
     priority=10
 }
 EOF
-        echo "[OK] 已向 ${WPA_CONF} 添加 ${SSID}"
-    else
-        echo "[OK] ${WPA_CONF} 已包含 ${SSID}"
-    fi
-    chmod 600 "$WPA_CONF"
+    mv -f -- "$tmp" "$WPA_CONF"
+    echo "[OK] 已向 $WPA_CONF 添加 $SSID"
+)
+if (( configure_wpa )); then
+    set +e
+    configure_wpa_wifi
+    rc=$?
+    set -e
+    if (( rc )); then echo '[!] 未添加无线配置，请检查 wpa_supplicant' >&2; fi
 fi
 
-# 3. systemd 服务：开机自启 + 崩溃自动重启
-cat > "$SERVICE_FILE" <<EOF
-[Unit]
-Description=BJTU campus network auto login (V4.3)
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=${APP_DIR}
-ExecStart=${PYTHON_BIN} -I -B "${SCRIPT}"
-UMask=0077
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-systemctl restart "$SERVICE_NAME"
-sleep 2
-if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-    echo "[X] 服务启动失败，请运行 journalctl -u $SERVICE_NAME -n 30" >&2
-    exit 1
-fi
-
-echo
-echo "[OK] 服务 ${SERVICE_NAME} 已启用并启动"
-echo "     脚本 : ${SCRIPT}"
-echo "     日志 : ${APP_DIR}/logs/autologin.log"
-echo "     管理 : sudo bjtu"
-echo "     卸载 : sudo bjtu uninstall"
-echo "     提示 : 有线可用时优先走有线；否则自动连接 ${SSID} 并认证"
-systemctl --no-pager --full status "$SERVICE_NAME" 2>/dev/null | head -15 || true
+echo "[OK] 已启动 $SERVICE_NAME"
+echo "     管理 sudo bjtu"
+echo "     日志 sudo bjtu logs"
+echo "     卸载 sudo bjtu uninstall"

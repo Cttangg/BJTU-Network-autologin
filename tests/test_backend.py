@@ -46,7 +46,28 @@ class Backend(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.store.save_settings({})
         self.assertEqual(self.store.settings()['mode'], 'wired')
-        self.assertEqual(list(self.store.home.iterdir()), [self.store.config])
+        self.assertEqual(set(self.store.home.iterdir()), {self.store.config,self.store.lock})
+
+    def test_stale_config_update_fails_without_overwriting(self):
+        base = self.store.settings()
+        self.store.save_settings({'mode':'wired'},expected=base)
+        with self.assertRaises(ValueError):
+            self.store.save_settings({'mode':'wireless'},expected=base)
+        self.assertEqual(self.store.settings()['mode'],'wired')
+
+    def test_inflight_login_does_not_race_reloaded_interface(self):
+        self.store.save_credentials('test','fake')
+        app = m.AutoLogin()
+        app.refresh(self.store)
+        app.pending['old'] = time.monotonic()
+        self.store.save_settings({'wlan_iface':'wlan1'})
+        app.refresh(self.store)
+        app.check_access = Mock(return_value=(m.State.CAPTIVE, {}))
+        with patch.object(m, 'login_wireless') as login:
+            p = dict(kind='wireless',iface='wlan1',ip='10.1.2.3')
+            self.assertEqual(app.probe_and_auth(p),m.State.COOLDOWN)
+            app.check_access.assert_called_once_with(p)
+            login.assert_not_called()
 
     def test_credentials(self):
         self.store.save_credentials('example-user', ' 复杂!pass ')
@@ -77,6 +98,46 @@ class Backend(unittest.TestCase):
         app.refresh(self.store)
         self.assertEqual(app.auth_pause,0)
         self.assertEqual(m.USER_PASSWORD,'changed')
+
+    def test_reload_clears_only_obsolete_state(self):
+        self.store.save_credentials('test','fake')
+        app = m.AutoLogin()
+        app.refresh(self.store)
+        app.auth_pause = float('inf')
+        app.pending['old'] = 10
+        app.managed_wifi = 'wlan0'
+        app.wifi_request = ('wlan0', 100)
+        app.return_key = 'old'
+        app.wired_retry['old'] = 1000
+        self.store.save_settings(dict(probe_interval=30))
+        app.refresh(self.store)
+        self.assertTrue(app.pending)
+        self.assertEqual(app.managed_wifi,'wlan0')
+        self.store.save_settings(dict(wlan_iface='wlan1'))
+        app.refresh(self.store)
+        self.assertFalse(app.pending or app.wired_retry)
+        self.assertIsNone(app.managed_wifi)
+        self.assertIsNone(app.wifi_request)
+        self.assertIsNone(app.return_key)
+        self.assertEqual(app.auth_pause,float('inf'))
+        app.pending['old'] = 11
+        self.store.save_credentials('test','updated')
+        app.refresh(self.store)
+        self.assertFalse(app.pending)
+        self.assertEqual(app.auth_pause,0)
+
+    def test_wired_prefixes_only_select_candidates(self):
+        app = m.AutoLogin()
+        self.store.save_credentials('test','fake')
+        self.store.save_settings({'wired_prefixes':parse_option('wired_prefixes','172.,10.2.')})
+        app.refresh(self.store)
+        candidates = []
+        for ip in ('10.20.1.1','10.2.1.1','192.168.1.1'):
+            app.consider_wired(dict(kind='wired',iface='eth0',ip=ip),candidates,{})
+        self.assertEqual([p['ip'] for p in candidates],['10.2.1.1'])
+        for bad in ([],[''],['10'], ['999.'],['01.2.'],['10.0.0.1.']):
+            with self.assertRaises(ValueError):
+                self.store.save_settings({'wired_prefixes':bad})
 
     def test_snapshot_and_request(self):
         self.assertFalse(status(self.store)['running'])
@@ -111,7 +172,16 @@ class Backend(unittest.TestCase):
         with patch.object(m.sys, 'argv', ['client','--once']):
             self.assertEqual(app.run(self.store),0)
         self.assertEqual(status(self.store)['state'],'online')
+        self.assertFalse(status(self.store)['login_verified'])
         self.assertNotIn('example', self.store.status.read_text())
+
+    def test_purge_checks_every_path_before_deleting(self):
+        self.store.save_credentials('example','password')
+        self.store.log.parent.mkdir(exist_ok=True)
+        self.store.log.mkdir()
+        with self.assertRaises(ValueError):
+            bjtu.purge(self.store)
+        self.assertTrue(self.store.credentials.exists())
 
     def test_purge_scoped(self):
         self.store.save_settings({})

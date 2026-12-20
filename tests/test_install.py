@@ -63,6 +63,7 @@ done
         self.assertEqual(p.stdout.count('apt update'), 1)
         self.assertIn('wpasupplicant', p.stdout)
         self.assertIn('wpa=1', p.stdout)
+        self.assertIn('DHCP', p.stdout)
 
     def test_keep_network_and_networkmanager(self):
         for keep, manager in ((False, True), (True, True), (True, False)):

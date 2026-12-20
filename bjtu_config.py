@@ -12,7 +12,7 @@ VERSION = '4.3.0-dev'
 HOME = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 DEFAULTS = dict(mode='auto', wired_iface='', wlan_iface='', ssid='web.wlan.bjtu',
                 auto_connect_wifi=True, prefer_wired=True, force_wifi=False,
-                allow_logout=False, probe_interval=60)
+                allow_logout=False, probe_interval=60, wired_prefixes=['172.'])
 
 
 def atomic_json(path, data):
@@ -47,6 +47,14 @@ def validate(values):
             raise ValueError(key + ' 类型错误')
         if isinstance(val, str) and (not val.isprintable() or val != val.strip() or len(val) > 128):
             raise ValueError(key + ' 格式错误')
+    prefixes = result['wired_prefixes']
+    if not prefixes or len(prefixes) > 16:
+        raise ValueError('请指定 1 至 16 个有线 IPv4 前缀')
+    for prefix in prefixes:
+        if (not isinstance(prefix, str) or not re.fullmatch(r'(?:(?:0|[1-9][0-9]{0,2})\.){1,3}', prefix)
+                or any(int(part) > 255 for part in prefix[:-1].split('.'))):
+            raise ValueError('有线前缀示例 172. 或 10.20.，多个前缀以英文逗号分隔')
+    result['wired_prefixes'] = list(dict.fromkeys(prefixes))
     if result['mode'] not in ('auto', 'wired', 'wireless'):
         raise ValueError('mode 应为 auto、wired 或 wireless')
     if not 1 <= len(result['ssid'].encode('utf8')) <= 32:
@@ -60,6 +68,8 @@ def parse_option(key, raw):
     if key not in DEFAULTS:
         raise ValueError('未知配置项')
     value = raw.strip()
+    if key == 'wired_prefixes':
+        return [part.strip() for part in value.split(',')]
     if type(DEFAULTS[key]) is bool:
         value = value.lower()
         if value not in ('true', '1', 'yes', 'on', 'false', '0', 'no', 'off'):
@@ -106,6 +116,7 @@ class Store:
     def __init__(self, home=HOME):
         self.home = Path(home)
         self.config = self.home / 'config.json'
+        self.lock = self.home / '.config.lock'
         self.credentials = self.home / 'credentials.json'
         self.status = self.home / 'status.json'
         self.log = self.home / 'logs' / 'autologin.log'
@@ -120,8 +131,21 @@ class Store:
                     values[key] = parse_option(key, os.environ[env])
         return validate(values)
 
-    def save_settings(self, values):
-        atomic_json(self.config, validate(values))
+    def save_settings(self, values, expected=None):
+        data = validate(values)
+        # Lock a stable file, since replacing config.json changes its inode.
+        with self.lock.open('a+b') as lock:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            # Closing the descriptor releases either OS lock, including on errors.
+            if expected is not None and self.settings() != expected:
+                raise ValueError('配置已在其他终端变更，请重新读取后再保存')
+            atomic_json(self.config, data)
 
     def save_credentials(self, account, password):
         account, password = pair(account, password)
