@@ -55,11 +55,60 @@ class Backend(unittest.TestCase):
             self.store.save_settings({'mode':'wireless'},expected=base)
         self.assertEqual(self.store.settings()['mode'],'wired')
 
+    def test_mode_change_during_release_keeps_verification(self):
+        self.store.save_credentials('test', 'fake')
+        app = m.AutoLogin()
+        app.refresh(self.store)
+        path = dict(kind='wired', iface='eth0', ip='172.20.1.5')
+        app.choose_path = Mock(return_value=path)
+        app.other_online = Mock(return_value=None)
+        app.check_access = Mock(return_value=(m.State.CAPTIVE, {}))
+        with patch.object(m, 'login_wired') as login, patch.object(m.sys, 'argv', ['client', '--once']):
+            self.assertEqual(app.run(self.store), 4)
+            self.assertEqual(status(self.store)['state'], 'pending')
+            self.store.save_settings({'mode': 'wired'})
+            self.assertEqual(app.run(self.store), 4)
+            self.assertEqual(status(self.store)['state'], 'pending')
+            app.check_access.return_value = (m.State.ONLINE, None)
+            self.assertEqual(app.run(self.store), 0)
+            self.assertTrue(status(self.store)['login_verified'])
+            self.store.save_settings({'mode': 'auto'})
+            self.assertEqual(app.run(self.store), 0)
+            self.assertTrue(status(self.store)['login_verified'])
+            app.choose_path.return_value = dict(path, ip='172.20.1.6')
+            self.assertEqual(app.run(self.store), 0)
+            self.assertFalse(status(self.store)['login_verified'])
+            login.assert_called_once()
+
+    def test_reload_never_transfers_login_proof(self):
+        path = dict(kind='wireless', iface='wlan0', ip='10.1.2.3')
+        for change in ('ssid', 'credentials', 'mode', 'wlan_iface', 'ip', 'expired', 'same'):
+            with self.subTest(change=change):
+                self.store.save_settings({})
+                self.store.save_credentials('test', 'fake')
+                app = m.AutoLogin()
+                app.refresh(self.store)
+                started = time.monotonic()
+                if change == 'expired':
+                    started -= m.VERIFY_DELAYS[-1] + m.CHECK_INTERVAL + 1
+                app.pending[m.path_key(path)] = started
+                settings = {'mode': 'wireless'}
+                if change == 'credentials':
+                    self.store.save_credentials('test', 'changed')
+                elif change in ('ssid', 'wlan_iface', 'mode'):
+                    settings[change] = 'wired' if change == 'mode' else 'different'
+                self.store.save_settings(settings)
+                app.refresh(self.store)
+                app.check_access = Mock(return_value=(m.State.ONLINE, None))
+                new_path = dict(path, ip='10.1.2.4') if change == 'ip' else path
+                self.assertEqual(app.probe_and_auth(new_path), m.State.ONLINE)
+                self.assertEqual(app.login_verified, change == 'same')
+
     def test_inflight_login_does_not_race_reloaded_interface(self):
         self.store.save_credentials('test','fake')
         app = m.AutoLogin()
         app.refresh(self.store)
-        app.pending['old'] = time.monotonic()
+        app.pending[('wireless', 'wlan0', '10.1.2.3')] = time.monotonic()
         self.store.save_settings({'wlan_iface':'wlan1'})
         app.refresh(self.store)
         app.check_access = Mock(return_value=(m.State.CAPTIVE, {}))
@@ -104,7 +153,7 @@ class Backend(unittest.TestCase):
         app = m.AutoLogin()
         app.refresh(self.store)
         app.auth_pause = float('inf')
-        app.pending['old'] = 10
+        app.pending[('wireless', 'wlan0', '10.1.2.3')] = 10
         app.managed_wifi = 'wlan0'
         app.wifi_request = ('wlan0', 100)
         app.return_key = 'old'
@@ -120,7 +169,7 @@ class Backend(unittest.TestCase):
         self.assertIsNone(app.wifi_request)
         self.assertIsNone(app.return_key)
         self.assertEqual(app.auth_pause,float('inf'))
-        app.pending['old'] = 11
+        app.pending[('wireless', 'wlan0', '10.1.2.3')] = 11
         self.store.save_credentials('test','updated')
         app.refresh(self.store)
         self.assertFalse(app.pending)

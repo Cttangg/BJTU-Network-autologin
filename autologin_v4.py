@@ -1367,6 +1367,18 @@ class AutoLogin:
             self.heartbeat[key] = now
         self.next_probe = time.monotonic() + PROBE_INTERVAL
 
+    @staticmethod
+    def path_allowed(key, values):
+        # Called before apply_settings, while TARGET_SSID still identifies the old WLAN.
+        kind, iface, ip = key
+        if values['mode'] not in ('auto', kind):
+            return False
+        if kind == 'wired':
+            return (values['wired_iface'] in ('', iface) and
+                    ip.startswith(tuple(values['wired_prefixes'])))
+        return (kind == 'wireless' and values['wlan_iface'] in ('', iface) and
+                values['ssid'] == TARGET_SSID)
+
     def refresh(self, store):
         global USER_ACCOUNT, USER_PASSWORD
         values = store.settings(effective=True)
@@ -1381,15 +1393,19 @@ class AutoLogin:
             self.auth_pause = 0
             self.auth_error = None
         if changed or reroute:
-            self.login_verified = False
-            # Forget the old interface, but do not race an accepted login still in flight.
-            if self.pending:
-                self.release_deadline = max(self.pending.values()) + VERIFY_DELAYS[-1]
-            # Old path keys do not identify a new account or a new SSID.
-            for cache in (self.pending, self.next_login, self.rejections, self.failures,
-                          self.wired_retry, self.unknown, self.heartbeat, self.failed_portal):
+            # Keep the original timestamp only for a still-eligible path. choose_path
+            # rechecks the exact interface and IP before following a pending login.
+            for key, started in list(self.pending.items()):
+                if changed or not self.path_allowed(key, values):
+                    del self.pending[key]
+                    self.release_deadline = max(self.release_deadline, started + VERIFY_DELAYS[-1])
+            if changed or not self.current_key or not self.path_allowed(self.current_key, values):
+                self.login_verified = False
+                self.current_key = None
+            for cache in (self.next_login, self.rejections, self.failures, self.wired_retry,
+                          self.unknown, self.heartbeat, self.failed_portal):
                 cache.clear()
-            self.current_key = self.preferred = self.return_key = self.return_started = None
+            self.preferred = self.return_key = self.return_started = None
             self.return_check = 0
             self.last_state = None
         if reroute:
@@ -1437,7 +1453,7 @@ class AutoLogin:
                                                  for p in (store.config, store.credentials))
                         if revision != current_revision:
                             self.refresh(store)
-                            reporter.data.update(mode=self.mode, ready=True, login_verified=self.login_verified)
+                            reporter.data.update(mode=self.mode, ready=True, login_verified=False)
                             reporter.publish('starting')
                             revision = current_revision
                             log('已加载配置及凭据')
@@ -1502,6 +1518,7 @@ class AutoLogin:
                 time.sleep(CHECK_INTERVAL)
             except Exception as exc:
                 if reporter:
+                    reporter.data['login_verified'] = False
                     reporter.publish('network_error', error='probe_failed')
                 self.notice('loop', '网络检测异常 %s，稍后重试' % type(exc).__name__)
                 self.dns_cache = {}
